@@ -1,1 +1,3541 @@
-// Implemented by Wave 4: top-level LovelyShell CPUI application controller (`LovelyApp`).
+//! Top-level CPUI 0.4.3 application controller (`LovelyApp`) wiring together
+//! `lovely-config`, `lovely-term`, `lovely-ai`, `lovely-win`, and all `lovely-ui` views.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::Duration;
+
+use cpui::{
+    App, AppControl, Frame, Key, KeyCode as CpuiKeyCode, MotionEffect, Rect, Shortcut, Sizing, Ui,
+    Waker, Window,
+};
+use lovely_ai::{
+    AiClient, AiRequestHandle, AiStreamEvent, ChatMessage, FailedCommandContext, InlineAiMode,
+    TerminalContext,
+};
+use lovely_config::{
+    AppConfig, BackdropMode, ConfigEvent, ConfigManager, HistoryEntry, HistoryStore, KeyAction,
+    KeyChord, KeyCode as ConfigKeyCode, KeybindingMap, Modifiers as ConfigModifiers, SessionState,
+    SessionStore, ShellKind, ShellProfile, SnippetEntry, SnippetStore, SplitNodeState,
+    SshHostEntry, SshStore, TabState, ThemePalette, WorkspaceState, builtin_themes,
+};
+use lovely_term::{
+    DetectedLink, FocusDirection, GitStatusInfo, GitStatusMonitor, LinkTarget, PaneId,
+    SessionOptions, SplitAxis, SplitNode, TermWakeupCallback, TermWakeupEvent, TerminalSession,
+};
+use lovely_win::{
+    DEFAULT_APP_ID, GlobalHotkeyManager, HotkeyEvent, NotificationManager, SingleInstanceGuard,
+    TrayEvent, TrayManager, apply_window_appearance, extract_hwnd, open_file_in_editor,
+    open_url_or_path, reveal_in_explorer, toggle_window_visibility,
+};
+use uuid::Uuid;
+
+use crate::command_palette::{
+    CommandPaletteState, PaletteCategory, PaletteItem, PaletteSelection, render_command_palette,
+};
+use crate::inline_overlays::{
+    render_ai_inline_overlay, render_gutter_menu, render_search_bar, render_toast,
+};
+use crate::model::{
+    GutterMenuState, InlineAiOverlayState, LastCommandStatus, OverlayAction, ProfileSummary,
+    SearchOverlayState, SidebarAction, SidebarSection, SidebarTabSummary, SidebarUiState,
+    SidebarView, SplitViewAction, StatusbarAction, StatusbarView, TabStatusDot,
+    TerminalPaneAction, TerminalPaneMeta, TitlebarAction, TitlebarView, ToastState, ToastTone,
+    WorkspaceSummary,
+};
+use crate::settings_view::{SettingsAction, SettingsState, SettingsTab, render_settings_modal};
+use crate::sidebar::render_sidebar;
+use crate::split_view::{SplitDragState, render_split_tree};
+use crate::statusbar::render_statusbar;
+use crate::terminal_view::{PanePaintJob, TerminalViewState, paint_terminal_pane};
+use crate::theme_bridge::UiTokens;
+use crate::titlebar::{TitlebarUiState, render_titlebar};
+
+const TOAST_DURATION: Duration = Duration::from_secs(2);
+const DEFAULT_COLS: u16 = 100;
+const DEFAULT_ROWS: u16 = 30;
+
+struct PaneRecord {
+    custom_area_tag: u32,
+    profile_id: String,
+    profile_name: String,
+    shell_kind: ShellKind,
+    wsl_distro: Option<String>,
+    fallback_cwd: Option<String>,
+    override_title: Option<String>,
+    has_unread_bell: bool,
+    last_git_cwd: Option<String>,
+    last_command: Option<LastCommandStatus>,
+    last_cols: u16,
+    last_rows: u16,
+}
+
+struct TabRecord {
+    id: Uuid,
+    custom_title: Option<String>,
+    pinned: bool,
+    split_root: SplitNode,
+    active_pane_id: PaneId,
+    zoomed_pane: Option<PaneId>,
+    broadcast_active: bool,
+    split_drag: SplitDragState,
+}
+
+struct WorkspaceRecord {
+    id: Uuid,
+    name: String,
+    tabs: Vec<TabRecord>,
+    active_tab_id: Option<Uuid>,
+}
+
+enum AiStreamTarget {
+    Inline,
+    SidebarChat { message_id: Uuid },
+}
+
+struct ActiveAiStream {
+    handle: AiRequestHandle,
+    target: AiStreamTarget,
+}
+
+#[derive(Default)]
+struct DesktopRuntime {
+    single_instance: Option<SingleInstanceGuard>,
+    tray: Option<TrayManager>,
+    hotkeys: Option<GlobalHotkeyManager>,
+    notifications: Option<NotificationManager>,
+    initialized_on_main: bool,
+    registered_quake_spec: Option<String>,
+    last_dwm_state: Option<(isize, bool, BackdropMode, u8)>,
+    hide_requested: bool,
+}
+
+/// Complete LovelyShell application implementing [`cpui::App`].
+pub struct LovelyApp {
+    is_headless: bool,
+    config_mgr: Option<ConfigManager>,
+    config: AppConfig,
+    palette: ThemePalette,
+    tokens: UiTokens,
+    keymap: KeybindingMap,
+    config_rx: Option<mpsc::Receiver<ConfigEvent>>,
+
+    history_store: Option<HistoryStore>,
+    snippet_store: Option<SnippetStore>,
+    ssh_store: Option<SshStore>,
+    discovered_ssh: Vec<SshHostEntry>,
+    cached_history: Vec<HistoryEntry>,
+    cached_snippets: Vec<SnippetEntry>,
+    cached_ssh: Vec<SshHostEntry>,
+
+    workspaces: Vec<WorkspaceRecord>,
+    active_workspace_id: Uuid,
+    panes: HashMap<PaneId, PaneRecord>,
+    sessions: HashMap<PaneId, TerminalSession>,
+    view_states: HashMap<PaneId, TerminalViewState>,
+    paint_jobs: HashMap<u32, PanePaintJob>,
+    next_area_tag: u32,
+
+    waker_slot: Arc<OnceLock<Waker>>,
+    wake_pending: Arc<AtomicBool>,
+    term_tx: mpsc::Sender<TermWakeupEvent>,
+    term_rx: mpsc::Receiver<TermWakeupEvent>,
+    git_monitor: Option<GitStatusMonitor>,
+    demo_git_status: Option<GitStatusInfo>,
+
+    ai_client: AiClient,
+    ai_messages: Vec<ChatMessage>,
+    ai_error: Option<String>,
+    active_ai: Option<ActiveAiStream>,
+
+    titlebar_state: TitlebarUiState,
+    sidebar_state: SidebarUiState,
+    palette_state: CommandPaletteState,
+    settings_state: SettingsState,
+    search_state: SearchOverlayState,
+    ai_inline_state: InlineAiOverlayState,
+    gutter_menu_state: GutterMenuState,
+    toast: Option<ToastState>,
+
+    window_focused: bool,
+    force_quit: bool,
+    pending_clipboard_copy: Option<String>,
+    desktop: DesktopRuntime,
+}
+
+impl LovelyApp {
+    /// Construct the full production Windows application wired to ConPTY, DWM, tray,
+    /// global Quake hotkey, toast notifications, Git monitor, and TOML hot-reload.
+    pub fn new_live(
+        mut config_mgr: ConfigManager,
+        discovered_ssh: Vec<SshHostEntry>,
+        single_instance: Option<SingleInstanceGuard>,
+        initial_cwd: Option<String>,
+    ) -> Self {
+        let paths = config_mgr.paths().clone();
+        let config = config_mgr.config().clone();
+        let palette = config.theme();
+        let tokens = UiTokens::from_palette(&palette);
+        let keymap = config.keybinding_map();
+
+        let waker_slot = Arc::new(OnceLock::new());
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let wake_fn = build_coalesced_wake_fn(Arc::clone(&waker_slot), Arc::clone(&wake_pending));
+
+        let config_rx = match config_mgr.start_watching(Some(Arc::clone(&wake_fn))) {
+            Ok(rx) => Some(rx),
+            Err(err) => {
+                tracing::warn!(error = %err, "config watcher failed to start");
+                None
+            }
+        };
+
+        let git_wake = Arc::clone(&wake_fn);
+        let git_monitor = Some(GitStatusMonitor::new(Some(Arc::new(move |_| {
+            git_wake();
+        }))));
+
+        let history_store = HistoryStore::load(&paths).ok();
+        let snippet_store = SnippetStore::load(&paths).ok();
+        let ssh_store = SshStore::load(&paths).ok();
+
+        let cached_history = history_store
+            .as_ref()
+            .map(|s| s.entries().to_vec())
+            .unwrap_or_default();
+        let cached_snippets = snippet_store
+            .as_ref()
+            .map(|s| s.entries().to_vec())
+            .unwrap_or_default();
+        let cached_ssh = ssh_store
+            .as_ref()
+            .map(|s| s.merged_with_discovered(&discovered_ssh))
+            .unwrap_or_else(|| discovered_ssh.clone());
+
+        let (term_tx, term_rx) = mpsc::channel::<TermWakeupEvent>();
+        let settings_state = SettingsState::new(&config);
+
+        let mut app = Self {
+            is_headless: false,
+            config_mgr: Some(config_mgr),
+            config,
+            palette,
+            tokens,
+            keymap,
+            config_rx,
+            history_store,
+            snippet_store,
+            ssh_store,
+            discovered_ssh,
+            cached_history,
+            cached_snippets,
+            cached_ssh,
+            workspaces: Vec::new(),
+            active_workspace_id: Uuid::nil(),
+            panes: HashMap::new(),
+            sessions: HashMap::new(),
+            view_states: HashMap::new(),
+            paint_jobs: HashMap::new(),
+            next_area_tag: 1,
+            waker_slot,
+            wake_pending,
+            term_tx,
+            term_rx,
+            git_monitor,
+            demo_git_status: None,
+            ai_client: AiClient::new(),
+            ai_messages: Vec::new(),
+            ai_error: None,
+            active_ai: None,
+            titlebar_state: TitlebarUiState::default(),
+            sidebar_state: SidebarUiState::default(),
+            palette_state: CommandPaletteState::default(),
+            settings_state,
+            search_state: SearchOverlayState::default(),
+            ai_inline_state: InlineAiOverlayState::default(),
+            gutter_menu_state: GutterMenuState::default(),
+            toast: None,
+            window_focused: true,
+            force_quit: false,
+            pending_clipboard_copy: None,
+            desktop: DesktopRuntime {
+                single_instance,
+                ..DesktopRuntime::default()
+            },
+        };
+
+        let restored = app.config.terminal.restore_session
+            && app.restore_saved_session(&paths);
+
+        if !restored || app.workspaces.is_empty() {
+            let ws_id = Uuid::new_v4();
+            app.workspaces.push(WorkspaceRecord {
+                id: ws_id,
+                name: "默认工作区".into(),
+                tabs: Vec::new(),
+                active_tab_id: None,
+            });
+            app.active_workspace_id = ws_id;
+            app.spawn_tab_in_active_workspace(None, initial_cwd);
+        } else if let Some(cwd) = initial_cwd {
+            app.spawn_tab_in_active_workspace(None, Some(cwd));
+        }
+
+        app.sync_pane_focus();
+        app
+    }
+
+    /// Construct a deterministic headless demo instance for `cpui-test` verification and
+    /// visual screenshot audits (no live ConPTY shells, no tray/hotkey OS side effects).
+    pub fn new_demo_headless(mut config: AppConfig) -> Self {
+        if config.profiles.is_empty() {
+            config.merge_discovered_profiles(demo_profiles());
+        }
+        config.sanitize();
+
+        let palette = config.theme();
+        let tokens = UiTokens::from_palette(&palette);
+        let keymap = config.keybinding_map();
+        let settings_state = SettingsState::new(&config);
+        let (term_tx, term_rx) = mpsc::channel::<TermWakeupEvent>();
+
+        let mut app = Self {
+            is_headless: true,
+            config_mgr: None,
+            config,
+            palette,
+            tokens,
+            keymap,
+            config_rx: None,
+            history_store: None,
+            snippet_store: None,
+            ssh_store: None,
+            discovered_ssh: Vec::new(),
+            cached_history: demo_history(),
+            cached_snippets: demo_snippets(),
+            cached_ssh: demo_ssh_hosts(),
+            workspaces: Vec::new(),
+            active_workspace_id: Uuid::nil(),
+            panes: HashMap::new(),
+            sessions: HashMap::new(),
+            view_states: HashMap::new(),
+            paint_jobs: HashMap::new(),
+            next_area_tag: 1,
+            waker_slot: Arc::new(OnceLock::new()),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            term_tx,
+            term_rx,
+            git_monitor: None,
+            demo_git_status: Some(GitStatusInfo {
+                branch: "main".into(),
+                dirty: true,
+                staged: 1,
+                unstaged: 2,
+                untracked: 0,
+                ahead: 1,
+                behind: 0,
+            }),
+            ai_client: AiClient::new(),
+            ai_messages: demo_ai_messages(),
+            ai_error: None,
+            active_ai: None,
+            titlebar_state: TitlebarUiState::default(),
+            sidebar_state: SidebarUiState::default(),
+            palette_state: CommandPaletteState::default(),
+            settings_state,
+            search_state: SearchOverlayState::default(),
+            ai_inline_state: InlineAiOverlayState::default(),
+            gutter_menu_state: GutterMenuState::default(),
+            toast: None,
+            window_focused: true,
+            force_quit: false,
+            pending_clipboard_copy: None,
+            desktop: DesktopRuntime::default(),
+        };
+
+        app.populate_demo_workspaces();
+        app.sync_pane_focus();
+        app
+    }
+
+    // -----------------------------------------------------------------------
+    // Public helpers for tests & visual verification harnesses
+    // -----------------------------------------------------------------------
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn tokens(&self) -> UiTokens {
+        self.tokens
+    }
+
+    pub fn set_theme(&mut self, theme_id: &str) {
+        self.config.appearance.theme_id = theme_id.to_string();
+        self.apply_config_update(self.config.clone(), false);
+    }
+
+    pub fn set_sidebar_section(&mut self, section: SidebarSection) {
+        self.config.appearance.sidebar_visible = true;
+        self.sidebar_state.section = section;
+    }
+
+    pub fn set_sidebar_visible(&mut self, visible: bool) {
+        self.config.appearance.sidebar_visible = visible;
+    }
+
+    pub fn open_command_palette(&mut self) {
+        self.settings_state.close();
+        self.gutter_menu_state.close();
+        self.palette_state.open();
+    }
+
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.palette_state.close();
+        self.gutter_menu_state.close();
+        self.settings_state.open_with(&self.config);
+        self.settings_state.active_tab = tab;
+    }
+
+    pub fn open_search(&mut self, query: &str) {
+        if self.ai_inline_state.open {
+            self.cancel_active_ai();
+            self.ai_inline_state.close();
+        }
+        self.search_state.open();
+        self.search_state.query = query.to_string();
+        self.apply_search_to_active_pane();
+    }
+
+    pub fn open_ai_inline(&mut self, mode: InlineAiMode) {
+        if self.search_state.open {
+            self.search_state.close();
+            self.apply_search_to_active_pane();
+        }
+        self.ai_inline_state.open(mode);
+        if self.is_headless && self.ai_inline_state.prompt.is_empty() {
+            self.ai_inline_state.prompt = "查找当前目录大于 10MB 的文件".into();
+            self.ai_inline_state.response =
+                "```powershell\nGet-ChildItem -Recurse -File | Where-Object Length -gt 10MB | Sort-Object Length -Descending\n```\n按体积降序检索超过 10MB 的文件。".into();
+        }
+    }
+
+    pub fn open_gutter_menu_for_active(&mut self) {
+        if let Some(pid) = self.active_pane_id()
+            && let Some(session) = self.sessions.get(&pid)
+        {
+            let snap = session.snapshot();
+            let preferred = snap
+                .gutter_marks
+                .iter()
+                .rev()
+                .find(|m| m.exit_code.is_some_and(|c| c != 0))
+                .or_else(|| snap.gutter_marks.last())
+                .cloned();
+            if let Some(mark) = preferred {
+                let has_output = session
+                    .copy_command_output(mark.command_id)
+                    .is_some_and(|o| !o.trim().is_empty());
+                let cmd_text = mark.command_text.clone();
+                self.gutter_menu_state
+                    .open(pid, mark, (300.0, 220.0), cmd_text, has_output);
+            }
+        }
+    }
+
+    pub fn toggle_broadcast(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.broadcast_active = !tab.broadcast_active;
+        }
+    }
+
+    pub fn toggle_zoom(&mut self) {
+        if let Some(tab) = self.active_tab_mut() {
+            if tab.zoomed_pane.is_some() {
+                tab.zoomed_pane = None;
+            } else {
+                tab.zoomed_pane = Some(tab.active_pane_id);
+            }
+        }
+    }
+
+    pub fn active_pane_id(&self) -> Option<PaneId> {
+        self.active_tab().map(|t| t.active_pane_id)
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.active_workspace()
+            .map(|ws| ws.tabs.len())
+            .unwrap_or(0)
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.active_tab()
+            .map(|t| t.split_root.pane_count())
+            .unwrap_or(0)
+    }
+
+    pub fn is_palette_open(&self) -> bool {
+        self.palette_state.open
+    }
+
+    pub fn is_settings_open(&self) -> bool {
+        self.settings_state.open
+    }
+
+    pub fn is_search_open(&self) -> bool {
+        self.search_state.open
+    }
+
+    pub fn is_ai_inline_open(&self) -> bool {
+        self.ai_inline_state.open
+    }
+
+    pub fn is_gutter_menu_open(&self) -> bool {
+        self.gutter_menu_state.open
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal wakeup, session options & focus synchronization
+    // -----------------------------------------------------------------------
+
+    fn make_wake_fn(&self) -> Arc<dyn Fn() + Send + Sync> {
+        build_coalesced_wake_fn(
+            Arc::clone(&self.waker_slot),
+            Arc::clone(&self.wake_pending),
+        )
+    }
+
+    fn make_term_wakeup_cb(&self) -> TermWakeupCallback {
+        let tx = self.term_tx.clone();
+        let wake = self.make_wake_fn();
+        Arc::new(move |ev: TermWakeupEvent| {
+            let _ = tx.send(ev);
+            wake();
+        })
+    }
+
+    fn current_session_options(&self) -> SessionOptions {
+        SessionOptions {
+            scrollback_lines: self.config.terminal.scrollback_lines,
+            cursor_style: self.config.terminal.cursor_style,
+            cursor_blink: self.config.terminal.cursor_blink,
+            semantic_escape_chars: self.config.terminal.word_separators.clone(),
+            theme: self.palette.clone(),
+            log_highlights: self.config.log_highlights.clone(),
+            log_highlight_enabled: self.config.terminal.log_highlight_enabled,
+            cell_pixel_width: 8,
+            cell_pixel_height: 16,
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, tone: ToastTone) {
+        self.toast = Some(ToastState::show(msg, tone, TOAST_DURATION));
+    }
+
+    fn allocate_tag(&mut self) -> u32 {
+        let tag = self.next_area_tag;
+        self.next_area_tag = self.next_area_tag.wrapping_add(1).max(1);
+        tag
+    }
+
+    fn active_workspace(&self) -> Option<&WorkspaceRecord> {
+        self.workspaces
+            .iter()
+            .find(|w| w.id == self.active_workspace_id)
+            .or_else(|| self.workspaces.first())
+    }
+
+    fn active_workspace_mut(&mut self) -> Option<&mut WorkspaceRecord> {
+        let target_id = self.active_workspace_id;
+        if let Some(pos) = self.workspaces.iter().position(|w| w.id == target_id) {
+            return self.workspaces.get_mut(pos);
+        }
+        self.workspaces.first_mut()
+    }
+
+    fn active_tab(&self) -> Option<&TabRecord> {
+        let ws = self.active_workspace()?;
+        ws.active_tab_id
+            .and_then(|id| ws.tabs.iter().find(|t| t.id == id))
+            .or_else(|| ws.tabs.first())
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut TabRecord> {
+        let ws = self.active_workspace_mut()?;
+        if let Some(active_id) = ws.active_tab_id
+            && let Some(pos) = ws.tabs.iter().position(|t| t.id == active_id)
+        {
+            return ws.tabs.get_mut(pos);
+        }
+        ws.tabs.first_mut()
+    }
+
+    /// Synchronize `TerminalSession::send_focus(true/false)` so the active pane gets
+    /// solid cursor / DECSCUSR shapes while all inactive panes render hollow cursors.
+    fn sync_pane_focus(&mut self) {
+        let active_pid = self.active_pane_id();
+        for (&pid, session) in &self.sessions {
+            let focused = active_pid == Some(pid);
+            session.send_focus(focused);
+            if let Some(vs) = self.view_states.get_mut(&pid) {
+                if focused {
+                    vs.wants_focus = true;
+                }
+                vs.bump_revision();
+            }
+        }
+        if let Some(pid) = active_pid
+            && let Some(pane) = self.panes.get_mut(&pid)
+        {
+            pane.has_unread_bell = false;
+        }
+    }
+
+    fn resolve_profile(&self, profile_id: Option<&str>) -> ShellProfile {
+        if let Some(id) = profile_id
+            && let Some(found) = self.config.profiles.iter().find(|p| p.id == id)
+        {
+            return found.clone();
+        }
+        self.config
+            .active_default_profile()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn create_pane_session(
+        &mut self,
+        profile: &ShellProfile,
+        cwd_override: Option<String>,
+        override_title: Option<String>,
+    ) -> PaneId {
+        let pane_id = PaneId::new();
+        let mut launch_profile = profile.clone();
+        if let Some(ref cwd) = cwd_override
+            && !cwd.trim().is_empty()
+        {
+            launch_profile.working_dir = Some(cwd.clone());
+        }
+
+        let options = self.current_session_options();
+        let session = if self.is_headless {
+            let s = TerminalSession::new_headless_with_options(
+                pane_id,
+                DEFAULT_COLS,
+                DEFAULT_ROWS,
+                options,
+                Some(self.make_term_wakeup_cb()),
+            );
+            let cwd_disp = launch_profile
+                .working_dir
+                .as_deref()
+                .unwrap_or("E:\\LovelyShell");
+            let banner = format!(
+                "\x1b]7;file://localhost/{}\x07\x1b]133;A\x07\x1b[38;2;110;168;254m{} \x1b[0m{} > \x1b]133;B\x07",
+                cwd_disp.replace('\\', "/"),
+                launch_profile.name,
+                cwd_disp
+            );
+            s.feed_bytes(banner.as_bytes());
+            s
+        } else {
+            let wakeup = self.make_term_wakeup_cb();
+            match TerminalSession::spawn_with_id(
+                pane_id,
+                &launch_profile,
+                DEFAULT_COLS,
+                DEFAULT_ROWS,
+                options.clone(),
+                wakeup,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::error!(error = %err, program = %launch_profile.program, "failed to spawn ConPTY");
+                    let fallback = TerminalSession::new_headless_with_options(
+                        pane_id,
+                        DEFAULT_COLS,
+                        DEFAULT_ROWS,
+                        options,
+                        None,
+                    );
+                    let msg = format!(
+                        "\x1b[31m启动失败：{}\x1b[0m\r\n",
+                        launch_profile.program
+                    );
+                    fallback.feed_bytes(msg.as_bytes());
+                    fallback
+                }
+            }
+        };
+
+        let tag = self.allocate_tag();
+        let initial_cwd = launch_profile.working_dir.clone();
+        if let (Some(monitor), Some(cwd)) = (&self.git_monitor, initial_cwd.as_ref()) {
+            monitor.request_refresh(pane_id, cwd.clone());
+        }
+
+        self.panes.insert(
+            pane_id,
+            PaneRecord {
+                custom_area_tag: tag,
+                profile_id: launch_profile.id.clone(),
+                profile_name: launch_profile.name.clone(),
+                shell_kind: launch_profile.shell_kind,
+                wsl_distro: launch_profile.wsl_distro.clone(),
+                fallback_cwd: initial_cwd.clone(),
+                override_title,
+                has_unread_bell: false,
+                last_git_cwd: initial_cwd,
+                last_command: None,
+                last_cols: DEFAULT_COLS,
+                last_rows: DEFAULT_ROWS,
+            },
+        );
+        self.sessions.insert(pane_id, session);
+        self.view_states.insert(pane_id, TerminalViewState::new());
+        pane_id
+    }
+
+    fn spawn_tab_in_active_workspace(
+        &mut self,
+        profile_id: Option<&str>,
+        cwd_override: Option<String>,
+    ) -> Uuid {
+        let profile = self.resolve_profile(profile_id);
+        let pane_id = self.create_pane_session(&profile, cwd_override, None);
+        let tab_id = Uuid::new_v4();
+        let tab = TabRecord {
+            id: tab_id,
+            custom_title: None,
+            pinned: false,
+            split_root: SplitNode::leaf(pane_id),
+            active_pane_id: pane_id,
+            zoomed_pane: None,
+            broadcast_active: false,
+            split_drag: SplitDragState::new(),
+        };
+
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.tabs.push(tab);
+            ws.active_tab_id = Some(tab_id);
+        }
+        self.sync_pane_focus();
+        tab_id
+    }
+
+    fn spawn_ssh_tab(&mut self, host: &SshHostEntry) {
+        let ssh_profile = ShellProfile {
+            id: format!("ssh-{}", host.id),
+            name: format!("SSH · {}", host.alias),
+            shell_kind: ShellKind::Custom,
+            program: "ssh.exe".into(),
+            args: host.build_ssh_args(),
+            working_dir: None,
+            env: Default::default(),
+            shell_integration: false,
+            icon: "server".into(),
+            wsl_distro: None,
+            auto_discovered: false,
+        };
+        let title = format!("SSH · {}", host.alias);
+        let pane_id = self.create_pane_session(&ssh_profile, None, Some(title.clone()));
+        let tab_id = Uuid::new_v4();
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.tabs.push(TabRecord {
+                id: tab_id,
+                custom_title: Some(title),
+                pinned: false,
+                split_root: SplitNode::leaf(pane_id),
+                active_pane_id: pane_id,
+                zoomed_pane: None,
+                broadcast_active: false,
+                split_drag: SplitDragState::new(),
+            });
+            ws.active_tab_id = Some(tab_id);
+        }
+        self.sync_pane_focus();
+    }
+
+    fn split_pane(&mut self, target_pane: PaneId, axis: SplitAxis) {
+        let (profile_id, cwd) = self
+            .panes
+            .get(&target_pane)
+            .map(|p| {
+                let live_cwd = self
+                    .sessions
+                    .get(&target_pane)
+                    .and_then(|s| s.cwd())
+                    .or_else(|| p.fallback_cwd.clone());
+                (Some(p.profile_id.clone()), live_cwd)
+            })
+            .unwrap_or((None, None));
+        let profile = self.resolve_profile(profile_id.as_deref());
+        let new_pane = self.create_pane_session(&profile, cwd, None);
+
+        if let Some(tab) = self.active_tab_mut()
+            && tab.split_root.split_pane(target_pane, axis, new_pane)
+        {
+            tab.active_pane_id = new_pane;
+            tab.zoomed_pane = None;
+        }
+        self.sync_pane_focus();
+    }
+
+    fn close_pane_resources(&mut self, pane_id: PaneId) {
+        if let Some(session) = self.sessions.remove(&pane_id) {
+            session.kill();
+        }
+        self.panes.remove(&pane_id);
+        self.view_states.remove(&pane_id);
+        if let Some(ref monitor) = self.git_monitor {
+            monitor.remove_pane(pane_id);
+        }
+        if self.gutter_menu_state.pane_id == Some(pane_id) {
+            self.gutter_menu_state.close();
+        }
+    }
+
+    fn close_pane(&mut self, pane_id: PaneId) {
+        let Some(ws) = self.active_workspace_mut() else {
+            return;
+        };
+        let Some(tab_pos) = ws
+            .tabs
+            .iter()
+            .position(|t| t.split_root.contains(pane_id))
+        else {
+            return;
+        };
+
+        let result = ws.tabs[tab_pos].split_root.close_pane(pane_id);
+        match result {
+            lovely_term::ClosePaneResult::Closed { replacement_focus } => {
+                let tab = &mut ws.tabs[tab_pos];
+                if tab.active_pane_id == pane_id {
+                    tab.active_pane_id = replacement_focus;
+                }
+                if tab.zoomed_pane == Some(pane_id) {
+                    tab.zoomed_pane = None;
+                }
+                self.close_pane_resources(pane_id);
+            }
+            lovely_term::ClosePaneResult::ClosedLastPane => {
+                let tab_id = ws.tabs[tab_pos].id;
+                self.close_tab(tab_id);
+                return;
+            }
+            lovely_term::ClosePaneResult::NotFound => return,
+        }
+        self.sync_pane_focus();
+    }
+
+    fn close_tab(&mut self, tab_id: Uuid) {
+        let removed_panes = {
+            let Some(ws) = self.active_workspace_mut() else {
+                return;
+            };
+            let Some(pos) = ws.tabs.iter().position(|t| t.id == tab_id) else {
+                return;
+            };
+            let removed = ws.tabs.remove(pos);
+            if ws.active_tab_id == Some(tab_id) {
+                let next_idx = pos.min(ws.tabs.len().saturating_sub(1));
+                ws.active_tab_id = ws.tabs.get(next_idx).map(|t| t.id);
+            }
+            removed.split_root.pane_ids()
+        };
+
+        for pid in removed_panes {
+            self.close_pane_resources(pid);
+        }
+
+        if self.tab_count() == 0 {
+            self.spawn_tab_in_active_workspace(None, None);
+        } else {
+            self.sync_pane_focus();
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep_tab_id: Uuid) {
+        let to_remove: Vec<Uuid> = self
+            .active_workspace()
+            .map(|ws| {
+                ws.tabs
+                    .iter()
+                    .filter(|t| t.id != keep_tab_id && !t.pinned)
+                    .map(|t| t.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tid in to_remove {
+            self.close_tab(tid);
+        }
+        if let Some(ws) = self.active_workspace_mut() {
+            ws.active_tab_id = Some(keep_tab_id);
+        }
+        self.sync_pane_focus();
+    }
+
+    fn duplicate_tab(&mut self, tab_id: Uuid) {
+        let info = self.active_workspace().and_then(|ws| {
+            let tab = ws.tabs.iter().find(|t| t.id == tab_id)?;
+            let pid = tab.active_pane_id;
+            let pane = self.panes.get(&pid)?;
+            let cwd = self
+                .sessions
+                .get(&pid)
+                .and_then(|s| s.cwd())
+                .or_else(|| pane.fallback_cwd.clone());
+            Some((pane.profile_id.clone(), cwd))
+        });
+        if let Some((profile_id, cwd)) = info {
+            self.spawn_tab_in_active_workspace(Some(&profile_id), cwd);
+        }
+    }
+
+    fn focus_pane_in_direction(&mut self, dir: FocusDirection) {
+        let next = self.active_tab().and_then(|tab| {
+            if tab.zoomed_pane.is_some() {
+                return None;
+            }
+            tab.split_root.neighbor_in_direction(
+                tab.active_pane_id,
+                dir,
+                lovely_term::RectF::new(0.0, 0.0, 1000.0, 700.0),
+                4.0,
+            )
+        });
+        if let Some(pid) = next {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.active_pane_id = pid;
+            }
+            self.sync_pane_focus();
+        }
+    }
+
+    fn switch_tab_relative(&mut self, delta: isize) {
+        if let Some(ws) = self.active_workspace_mut() {
+            if ws.tabs.len() <= 1 {
+                return;
+            }
+            let cur = ws
+                .active_tab_id
+                .and_then(|id| ws.tabs.iter().position(|t| t.id == id))
+                .unwrap_or(0);
+            let next = (cur as isize + delta).rem_euclid(ws.tabs.len() as isize) as usize;
+            ws.active_tab_id = ws.tabs.get(next).map(|t| t.id);
+        }
+        self.sync_pane_focus();
+    }
+
+    fn switch_tab_index(&mut self, index: usize) {
+        if let Some(ws) = self.active_workspace_mut()
+            && let Some(tab) = ws.tabs.get(index)
+        {
+            ws.active_tab_id = Some(tab.id);
+        }
+        self.sync_pane_focus();
+    }
+
+    fn write_to_active_or_broadcast(&self, bytes: &[u8]) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.broadcast_active {
+            for pid in tab.split_root.pane_ids() {
+                if let Some(session) = self.sessions.get(&pid) {
+                    session.write_bytes(bytes);
+                }
+            }
+        } else if let Some(session) = self.sessions.get(&tab.active_pane_id) {
+            session.write_bytes(bytes);
+        }
+    }
+
+    fn paste_to_active_or_broadcast(&self, text: &str) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.broadcast_active {
+            for pid in tab.split_root.pane_ids() {
+                if let Some(session) = self.sessions.get(&pid) {
+                    session.send_paste(text);
+                }
+            }
+        } else if let Some(session) = self.sessions.get(&tab.active_pane_id) {
+            session.send_paste(text);
+        }
+    }
+
+    fn insert_command_text(&self, command: &str, execute: bool) {
+        let trimmed = command.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return;
+        }
+        if execute {
+            let mut payload = trimmed.as_bytes().to_vec();
+            payload.push(b'\r');
+            self.write_to_active_or_broadcast(&payload);
+        } else {
+            self.paste_to_active_or_broadcast(trimmed);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Config, session persistence & search synchronization
+    // -----------------------------------------------------------------------
+
+    fn apply_config_update(&mut self, mut new_cfg: AppConfig, persist: bool) {
+        new_cfg.sanitize();
+        self.config = new_cfg;
+        self.palette = self.config.theme();
+        self.tokens = UiTokens::from_palette(&self.palette);
+        self.keymap = self.config.keybinding_map();
+
+        let opts = self.current_session_options();
+        for session in self.sessions.values() {
+            session.update_options(opts.clone());
+        }
+        for vs in self.view_states.values_mut() {
+            vs.bump_revision();
+        }
+
+        if persist && let Some(ref mut mgr) = self.config_mgr {
+            *mgr.config_mut() = self.config.clone();
+            if let Err(err) = mgr.save() {
+                tracing::warn!(error = %err, "failed to save config.toml");
+                self.show_toast("配置保存失败", ToastTone::Error);
+            }
+        }
+
+        self.sync_quake_hotkey();
+    }
+
+    fn sync_quake_hotkey(&mut self) {
+        if self.is_headless {
+            return;
+        }
+        let Some(ref mut hk) = self.desktop.hotkeys else {
+            return;
+        };
+        if !self.config.window.quake_enabled {
+            hk.unregister_quake_hotkey();
+            self.desktop.registered_quake_spec = None;
+            return;
+        }
+        let desired = self.config.window.quake_hotkey.trim().to_string();
+        if self.desktop.registered_quake_spec.as_deref() == Some(desired.as_str()) {
+            return;
+        }
+        match hk.register_quake_hotkey(&desired) {
+            Ok(_) => {
+                self.desktop.registered_quake_spec = Some(desired);
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, spec = %desired, "failed to register Quake hotkey");
+            }
+        }
+    }
+
+    fn build_session_state(&self) -> SessionState {
+        let workspaces = self
+            .workspaces
+            .iter()
+            .map(|ws| WorkspaceState {
+                id: ws.id,
+                name: ws.name.clone(),
+                tabs: ws
+                    .tabs
+                    .iter()
+                    .map(|t| {
+                        let split_root = t.split_root.to_state(&|pid| {
+                            let pane = self.panes.get(&pid);
+                            let cwd = self
+                                .sessions
+                                .get(&pid)
+                                .and_then(|s| s.cwd())
+                                .or_else(|| pane.and_then(|p| p.fallback_cwd.clone()));
+                            let title = self
+                                .sessions
+                                .get(&pid)
+                                .and_then(|s| s.title())
+                                .or_else(|| pane.and_then(|p| p.override_title.clone()));
+                            lovely_term::LeafPersistInfo {
+                                profile_id: pane
+                                    .map(|p| p.profile_id.clone())
+                                    .unwrap_or_else(|| "powershell5".into()),
+                                cwd,
+                                title,
+                            }
+                        });
+                        TabState {
+                            id: t.id,
+                            title: self.resolve_tab_title(t),
+                            custom_title: t.custom_title.clone(),
+                            pinned: t.pinned,
+                            split_root,
+                            active_pane_id: t.active_pane_id.0,
+                        }
+                    })
+                    .collect(),
+                active_tab_id: ws.active_tab_id,
+            })
+            .collect();
+
+        SessionState {
+            version: 1,
+            workspaces,
+            active_workspace_id: Some(self.active_workspace_id),
+            sidebar_visible: self.config.appearance.sidebar_visible,
+            sidebar_width: self.config.appearance.sidebar_width,
+            saved_at: chrono::Utc::now(),
+        }
+    }
+
+    fn save_session_state(&self) {
+        if self.is_headless {
+            return;
+        }
+        if let Some(ref mgr) = self.config_mgr {
+            let state = self.build_session_state();
+            if let Err(err) = SessionStore::save(mgr.paths(), &state) {
+                tracing::debug!(error = %err, "failed to save session.json");
+            }
+        }
+    }
+
+    fn restore_saved_session(&mut self, paths: &lovely_config::AppPaths) -> bool {
+        let Ok(Some(saved)) = SessionStore::load(paths) else {
+            return false;
+        };
+        if saved.workspaces.is_empty() {
+            return false;
+        }
+
+        self.config.appearance.sidebar_visible = saved.sidebar_visible;
+        self.config.appearance.sidebar_width = saved.sidebar_width.clamp(180.0, 360.0);
+
+        for ws_state in saved.workspaces {
+            let mut restored_tabs = Vec::new();
+            for tab_state in ws_state.tabs {
+                let mut pane_map: HashMap<Uuid, PaneId> = HashMap::new();
+                let split_root = self.restore_split_node(&tab_state.split_root, &mut pane_map);
+                let active_pane_id = pane_map
+                    .get(&tab_state.active_pane_id)
+                    .copied()
+                    .unwrap_or_else(|| split_root.first_pane());
+                restored_tabs.push(TabRecord {
+                    id: tab_state.id,
+                    custom_title: tab_state.custom_title,
+                    pinned: tab_state.pinned,
+                    split_root,
+                    active_pane_id,
+                    zoomed_pane: None,
+                    broadcast_active: false,
+                    split_drag: SplitDragState::new(),
+                });
+            }
+            if !restored_tabs.is_empty() {
+                let active_tab_id = ws_state
+                    .active_tab_id
+                    .filter(|id| restored_tabs.iter().any(|t| t.id == *id))
+                    .or_else(|| restored_tabs.first().map(|t| t.id));
+                self.workspaces.push(WorkspaceRecord {
+                    id: ws_state.id,
+                    name: ws_state.name,
+                    tabs: restored_tabs,
+                    active_tab_id,
+                });
+            }
+        }
+
+        if self.workspaces.is_empty() {
+            return false;
+        }
+
+        self.active_workspace_id = saved
+            .active_workspace_id
+            .filter(|id| self.workspaces.iter().any(|w| w.id == *id))
+            .unwrap_or(self.workspaces[0].id);
+        true
+    }
+
+    fn restore_split_node(
+        &mut self,
+        state: &SplitNodeState,
+        pane_map: &mut HashMap<Uuid, PaneId>,
+    ) -> SplitNode {
+        match state {
+            SplitNodeState::Leaf {
+                pane_id,
+                profile_id,
+                cwd,
+                title,
+            } => {
+                let profile = self.resolve_profile(Some(profile_id));
+                let live_pid = self.create_pane_session(&profile, cwd.clone(), title.clone());
+                pane_map.insert(*pane_id, live_pid);
+                SplitNode::leaf(live_pid)
+            }
+            SplitNodeState::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let a = self.restore_split_node(first, pane_map);
+                let b = self.restore_split_node(second, pane_map);
+                SplitNode::Split {
+                    axis: (*axis).into(),
+                    ratio: ratio.clamp(0.15, 0.85),
+                    first: Box::new(a),
+                    second: Box::new(b),
+                }
+            }
+        }
+    }
+
+    fn apply_search_to_active_pane(&mut self) {
+        let Some(pid) = self.active_pane_id() else {
+            return;
+        };
+        if let Some(session) = self.sessions.get(&pid) {
+            if self.search_state.open && !self.search_state.query.is_empty() {
+                session.set_search(
+                    self.search_state.query.clone(),
+                    self.search_state.regex_enabled,
+                    self.search_state.case_sensitive,
+                );
+                let (cur, total, _, _) = session.search_status();
+                self.search_state.match_count = total;
+                self.search_state.current_match = cur.unwrap_or(0);
+            } else {
+                session.clear_search();
+                self.search_state.match_count = 0;
+                self.search_state.current_match = 0;
+            }
+            if let Some(vs) = self.view_states.get_mut(&pid) {
+                vs.bump_revision();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // AI tasks (Ctrl+K inline, OSC 133 error diagnose, sidebar chat)
+    // -----------------------------------------------------------------------
+
+    fn active_terminal_context(&self) -> TerminalContext {
+        let Some(pid) = self.active_pane_id() else {
+            return TerminalContext::default();
+        };
+        let pane = self.panes.get(&pid);
+        let session = self.sessions.get(&pid);
+        let cwd = session
+            .and_then(|s| s.cwd())
+            .or_else(|| pane.and_then(|p| p.fallback_cwd.clone()));
+        let shell_name = pane
+            .map(|p| p.profile_name.clone())
+            .unwrap_or_else(|| "PowerShell".into());
+        let recent_lines = session
+            .map(|s| {
+                s.recent_lines(self.config.ai.max_context_lines)
+                    .lines()
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        TerminalContext {
+            cwd,
+            shell_name,
+            os_info: "Windows 11".into(),
+            recent_lines,
+        }
+    }
+
+    fn cancel_active_ai(&mut self) {
+        if let Some(active) = self.active_ai.take() {
+            active.handle.cancel();
+            match active.target {
+                AiStreamTarget::Inline => {
+                    self.ai_inline_state.streaming = false;
+                }
+                AiStreamTarget::SidebarChat { message_id } => {
+                    if let Some(msg) = self.ai_messages.iter_mut().find(|m| m.id == message_id) {
+                        msg.streaming = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_inline_ai(&mut self, mode: InlineAiMode, prompt: String) {
+        let trimmed = prompt.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.cancel_active_ai();
+        self.ai_inline_state.mode = mode;
+        self.ai_inline_state.prompt = trimmed.clone();
+        self.ai_inline_state.response.clear();
+        self.ai_inline_state.error = None;
+        self.ai_inline_state.streaming = true;
+
+        let ctx = self.active_terminal_context();
+        let wake = self.make_wake_fn();
+        let handle = self
+            .ai_client
+            .generate_or_explain(&self.config.ai, mode, &trimmed, ctx, Some(wake));
+        self.active_ai = Some(ActiveAiStream {
+            handle,
+            target: AiStreamTarget::Inline,
+        });
+    }
+
+    fn start_sidebar_ai_chat(&mut self, user_text: String) {
+        let trimmed = user_text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.cancel_active_ai();
+        self.ai_error = None;
+        self.ai_messages.push(ChatMessage::user(trimmed));
+        let history_snapshot = self.ai_messages.clone();
+
+        let assistant = ChatMessage::assistant_streaming();
+        let msg_id = assistant.id;
+        self.ai_messages.push(assistant);
+
+        let ctx = if self.config.ai.include_terminal_context {
+            Some(self.active_terminal_context())
+        } else {
+            None
+        };
+        let wake = self.make_wake_fn();
+        let handle = self
+            .ai_client
+            .stream_chat(&self.config.ai, &history_snapshot, ctx, Some(wake));
+        self.active_ai = Some(ActiveAiStream {
+            handle,
+            target: AiStreamTarget::SidebarChat { message_id: msg_id },
+        });
+    }
+
+    fn start_diagnose_command(&mut self, pane_id: PaneId, command_id: u64) {
+        let Some(session) = self.sessions.get(&pane_id) else {
+            return;
+        };
+        let record = session
+            .command_records()
+            .into_iter()
+            .find(|r| r.id == command_id)
+            .or_else(|| session.last_finished_command());
+        let Some(record) = record else {
+            return;
+        };
+
+        let pane = self.panes.get(&pane_id);
+        let failed = FailedCommandContext {
+            command: record.command_text.clone(),
+            exit_code: record.exit_code,
+            output: record.output_text.clone(),
+            cwd: session
+                .cwd()
+                .or_else(|| pane.and_then(|p| p.fallback_cwd.clone())),
+            shell_name: pane
+                .map(|p| p.profile_name.clone())
+                .unwrap_or_else(|| "PowerShell".into()),
+        };
+
+        self.config.appearance.sidebar_visible = true;
+        self.sidebar_state.section = SidebarSection::Ai;
+        self.cancel_active_ai();
+        self.ai_error = None;
+
+        let summary = format!(
+            "诊断失败命令（退出码 {}）：`{}`",
+            failed.exit_code.unwrap_or(1),
+            failed.command
+        );
+        self.ai_messages.push(ChatMessage::user(summary));
+        let assistant = ChatMessage::assistant_streaming();
+        let msg_id = assistant.id;
+        self.ai_messages.push(assistant);
+
+        let wake = self.make_wake_fn();
+        let handle = self
+            .ai_client
+            .diagnose_failed_command(&self.config.ai, failed, Some(wake));
+        self.active_ai = Some(ActiveAiStream {
+            handle,
+            target: AiStreamTarget::SidebarChat { message_id: msg_id },
+        });
+    }
+
+    fn drain_ai_stream(&mut self) {
+        let mut finished = false;
+        if let Some(ref active) = self.active_ai {
+            while let Ok(evt) = active.handle.try_recv() {
+                match (&active.target, evt) {
+                    (AiStreamTarget::Inline, AiStreamEvent::Delta(chunk)) => {
+                        self.ai_inline_state.response.push_str(&chunk);
+                    }
+                    (AiStreamTarget::Inline, AiStreamEvent::Done) => {
+                        self.ai_inline_state.streaming = false;
+                        finished = true;
+                    }
+                    (AiStreamTarget::Inline, AiStreamEvent::Error(err)) => {
+                        self.ai_inline_state.streaming = false;
+                        self.ai_inline_state.error = Some(err);
+                        finished = true;
+                    }
+                    (AiStreamTarget::SidebarChat { message_id }, AiStreamEvent::Delta(chunk)) => {
+                        if let Some(msg) =
+                            self.ai_messages.iter_mut().find(|m| m.id == *message_id)
+                        {
+                            msg.content.push_str(&chunk);
+                        }
+                    }
+                    (AiStreamTarget::SidebarChat { message_id }, AiStreamEvent::Done) => {
+                        if let Some(msg) =
+                            self.ai_messages.iter_mut().find(|m| m.id == *message_id)
+                        {
+                            msg.streaming = false;
+                        }
+                        finished = true;
+                    }
+                    (AiStreamTarget::SidebarChat { message_id }, AiStreamEvent::Error(err)) => {
+                        if let Some(msg) =
+                            self.ai_messages.iter_mut().find(|m| m.id == *message_id)
+                        {
+                            msg.streaming = false;
+                            if msg.content.trim().is_empty() {
+                                self.ai_messages.retain(|m| m.id != *message_id);
+                            }
+                        }
+                        self.ai_error = Some(err);
+                        finished = true;
+                    }
+                }
+            }
+        }
+        if finished {
+            self.active_ai = None;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Background event draining (PTY, Config hot-reload, Desktop events)
+    // -----------------------------------------------------------------------
+
+    fn drain_config_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(ref rx) = self.config_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                ConfigEvent::Reloaded(cfg) => {
+                    self.apply_config_update(cfg.clone(), false);
+                    self.settings_state.sync_from_config(&self.config);
+                    self.show_toast("配置已重载", ToastTone::Success);
+                }
+                ConfigEvent::Error(_) => {
+                    self.show_toast("配置语法错误", ToastTone::Error);
+                }
+            }
+        }
+    }
+
+    fn drain_terminal_events(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.term_rx.try_recv() {
+            events.push(ev);
+        }
+        let active_pid = self.active_pane_id();
+
+        for ev in events {
+            match ev {
+                TermWakeupEvent::Output(pid) => {
+                    if let Some(vs) = self.view_states.get_mut(&pid) {
+                        vs.bump_revision();
+                    }
+                }
+                TermWakeupEvent::TitleChanged(pid, _) => {
+                    if let Some(vs) = self.view_states.get_mut(&pid) {
+                        vs.bump_revision();
+                    }
+                }
+                TermWakeupEvent::CwdChanged(pid, cwd) => {
+                    let changed = self
+                        .panes
+                        .get_mut(&pid)
+                        .is_some_and(|p| {
+                            if p.last_git_cwd.as_deref() != Some(cwd.as_str()) {
+                                p.last_git_cwd = Some(cwd.clone());
+                                p.fallback_cwd = Some(cwd.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if changed && let Some(ref monitor) = self.git_monitor {
+                        monitor.request_refresh(pid, cwd);
+                    }
+                }
+                TermWakeupEvent::CommandStarted {
+                    pane_id,
+                    command_id,
+                    command,
+                } => {
+                    if let Some(pane) = self.panes.get_mut(&pane_id) {
+                        pane.last_command = Some(LastCommandStatus {
+                            command_id,
+                            command_text: command,
+                            running: true,
+                            exit_code: None,
+                            duration_ms: None,
+                        });
+                    }
+                }
+                TermWakeupEvent::CommandFinished { pane_id, record } => {
+                    let (shell_name, cwd) = {
+                        let pane = self.panes.get_mut(&pane_id);
+                        let shell = pane
+                            .as_ref()
+                            .map(|p| p.profile_name.clone())
+                            .unwrap_or_default();
+                        if let Some(p) = pane {
+                            p.last_command = Some(LastCommandStatus {
+                                command_id: record.id,
+                                command_text: record.command_text.clone(),
+                                running: false,
+                                exit_code: record.exit_code,
+                                duration_ms: record.duration_ms,
+                            });
+                            if let Some(ref monitor) = self.git_monitor
+                                && let Some(ref cwd) = p.last_git_cwd
+                            {
+                                monitor.request_refresh(pane_id, cwd.clone());
+                            }
+                        }
+                        let cwd = self.sessions.get(&pane_id).and_then(|s| s.cwd());
+                        (shell, cwd)
+                    };
+
+                    if !record.command_text.trim().is_empty()
+                        && let Some(ref mut store) = self.history_store
+                    {
+                        store.record(
+                            record.command_text.clone(),
+                            cwd.clone(),
+                            shell_name,
+                            record.exit_code,
+                            record.duration_ms,
+                        );
+                        let _ = store.save();
+                        self.cached_history = store.entries().to_vec();
+                    }
+
+                    let duration_secs = record.duration_ms.unwrap_or(0) / 1_000;
+                    let should_notify = !self.is_headless
+                        && self.config.notifications.enabled
+                        && duration_secs >= self.config.notifications.long_command_threshold_secs
+                        && (!self.config.notifications.only_when_unfocused
+                            || !self.window_focused
+                            || active_pid != Some(pane_id));
+                    if should_notify && let Some(ref notif) = self.desktop.notifications {
+                        let success = record.exit_code.unwrap_or(0) == 0;
+                        let _ = notif.send_command_finished(
+                            &record.command_text,
+                            duration_secs,
+                            success,
+                            &pane_id.0.to_string(),
+                        );
+                    }
+                }
+                TermWakeupEvent::ClipboardStore(_, text) => {
+                    self.pending_clipboard_copy = Some(text);
+                }
+                TermWakeupEvent::Bell(pid) => {
+                    if active_pid != Some(pid)
+                        && let Some(pane) = self.panes.get_mut(&pid)
+                    {
+                        pane.has_unread_bell = true;
+                    }
+                }
+                TermWakeupEvent::Exited { pane_id, .. } => {
+                    if let Some(vs) = self.view_states.get_mut(&pane_id) {
+                        vs.bump_revision();
+                    }
+                }
+            }
+        }
+    }
+
+    fn init_desktop_on_main(&mut self, waker: Waker) {
+        if self.is_headless || self.desktop.initialized_on_main {
+            return;
+        }
+        self.desktop.initialized_on_main = true;
+
+        if let Some(ref single) = self.desktop.single_instance {
+            single.wake_with(waker.clone());
+        }
+
+        match TrayManager::new(DEFAULT_APP_ID, waker.clone()) {
+            Ok(tray) => self.desktop.tray = Some(tray),
+            Err(err) => tracing::debug!(error = %err, "tray init skipped"),
+        }
+
+        match GlobalHotkeyManager::new(DEFAULT_APP_ID) {
+            Ok(mut hk) => {
+                hk.wake_with(waker.clone());
+                if self.config.window.quake_enabled {
+                    let spec = self.config.window.quake_hotkey.clone();
+                    if hk.register_quake_hotkey(&spec).is_ok() {
+                        self.desktop.registered_quake_spec = Some(spec);
+                    }
+                }
+                self.desktop.hotkeys = Some(hk);
+            }
+            Err(err) => tracing::debug!(error = %err, "global hotkey init skipped"),
+        }
+
+        match NotificationManager::new("LovelyShell", waker) {
+            Ok(notif) => self.desktop.notifications = Some(notif),
+            Err(err) => tracing::debug!(error = %err, "desktop notification init skipped"),
+        }
+    }
+
+    fn focus_pane_globally(&mut self, target_pid: PaneId) -> bool {
+        for ws in &mut self.workspaces {
+            for tab in &mut ws.tabs {
+                if tab.split_root.contains(target_pid) {
+                    let ws_id = ws.id;
+                    let tab_id = tab.id;
+                    tab.active_pane_id = target_pid;
+                    ws.active_tab_id = Some(tab_id);
+                    self.active_workspace_id = ws_id;
+                    self.sync_pane_focus();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // -----------------------------------------------------------------------
+    // View-model builders for Titlebar, Sidebar, Statusbar & Command Palette
+    // -----------------------------------------------------------------------
+
+    fn profile_summaries(&self) -> Vec<ProfileSummary> {
+        self.config
+            .profiles
+            .iter()
+            .map(|p| ProfileSummary {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                shell_kind: p.shell_kind,
+            })
+            .collect()
+    }
+
+    fn workspace_summaries(&self) -> Vec<WorkspaceSummary> {
+        self.workspaces
+            .iter()
+            .map(|ws| WorkspaceSummary {
+                id: ws.id,
+                name: ws.name.clone(),
+                tab_count: ws.tabs.len(),
+                active: ws.id == self.active_workspace_id,
+            })
+            .collect()
+    }
+
+    fn resolve_tab_title(&self, tab: &TabRecord) -> String {
+        if let Some(ref custom) = tab.custom_title
+            && !custom.trim().is_empty()
+        {
+            return custom.clone();
+        }
+        let pid = tab.active_pane_id;
+        if let Some(title) = self
+            .sessions
+            .get(&pid)
+            .and_then(|s| s.title())
+            .filter(|t| !t.trim().is_empty())
+        {
+            return title;
+        }
+        if let Some(pane) = self.panes.get(&pid) {
+            if let Some(ref ov) = pane.override_title
+                && !ov.trim().is_empty()
+            {
+                return ov.clone();
+            }
+            return pane.profile_name.clone();
+        }
+        "终端".into()
+    }
+
+    fn build_titlebar_view(&self, ui: &Ui<'_>) -> TitlebarView {
+        let active_ws_name = self
+            .active_workspace()
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "默认工作区".into());
+        let active_tab = self.active_tab();
+        let active_title = active_tab
+            .map(|t| {
+                let base = self.resolve_tab_title(t);
+                if let Some(cwd) = self
+                    .sessions
+                    .get(&t.active_pane_id)
+                    .and_then(|s| s.cwd())
+                    .or_else(|| {
+                        self.panes
+                            .get(&t.active_pane_id)
+                            .and_then(|p| p.fallback_cwd.clone())
+                    })
+                    && let Some(leaf) = short_cwd_leaf(&cwd)
+                    && !base.contains(&leaf)
+                {
+                    return format!("{base} · {leaf}");
+                }
+                base
+            })
+            .unwrap_or_else(|| "LovelyShell".into());
+
+        TitlebarView {
+            sidebar_visible: self.config.appearance.sidebar_visible,
+            workspaces: self.workspace_summaries(),
+            active_workspace_name: active_ws_name,
+            active_title,
+            profiles: self.profile_summaries(),
+            broadcast_active: active_tab.is_some_and(|t| t.broadcast_active),
+            zoom_active: active_tab.is_some_and(|t| t.zoomed_pane.is_some()),
+            window_maximized: ui.window_maximized(),
+            show_window_controls: true,
+        }
+    }
+
+    fn build_sidebar_tabs(&self) -> Vec<SidebarTabSummary> {
+        let Some(ws) = self.active_workspace() else {
+            return Vec::new();
+        };
+        ws.tabs
+            .iter()
+            .map(|tab| {
+                let pid = tab.active_pane_id;
+                let pane = self.panes.get(&pid);
+                let cwd_short = self
+                    .sessions
+                    .get(&pid)
+                    .and_then(|s| s.cwd())
+                    .or_else(|| pane.and_then(|p| p.fallback_cwd.clone()))
+                    .and_then(|c| short_cwd_leaf(&c));
+                let status = match pane.and_then(|p| p.last_command.as_ref()) {
+                    Some(cmd) if cmd.running => TabStatusDot::Running,
+                    Some(cmd) => match cmd.exit_code {
+                        Some(0) => TabStatusDot::Success,
+                        Some(_) => TabStatusDot::Error,
+                        None => TabStatusDot::Idle,
+                    },
+                    None => TabStatusDot::Idle,
+                };
+                SidebarTabSummary {
+                    id: tab.id,
+                    title: self.resolve_tab_title(tab),
+                    cwd_short,
+                    shell_kind: pane.map(|p| p.shell_kind).unwrap_or(ShellKind::Pwsh),
+                    active: ws.active_tab_id == Some(tab.id),
+                    pinned: tab.pinned,
+                    pane_count: tab.split_root.pane_count(),
+                    status,
+                    has_unread_bell: pane.is_some_and(|p| p.has_unread_bell),
+                }
+            })
+            .collect()
+    }
+
+    fn build_statusbar_view(&self) -> StatusbarView {
+        let active_tab = self.active_tab();
+        let pid = active_tab.map(|t| t.active_pane_id);
+        let pane = pid.and_then(|id| self.panes.get(&id));
+        let session = pid.and_then(|id| self.sessions.get(&id));
+
+        let cwd = session
+            .and_then(|s| s.cwd())
+            .or_else(|| pane.and_then(|p| p.fallback_cwd.clone()));
+        let git = pid
+            .and_then(|id| self.git_monitor.as_ref().and_then(|m| m.get(id)))
+            .or_else(|| self.demo_git_status.clone());
+        let (cols, rows) = pane
+            .map(|p| (p.last_cols, p.last_rows))
+            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+
+        StatusbarView {
+            cwd,
+            git,
+            profile_id: pane
+                .map(|p| p.profile_id.clone())
+                .unwrap_or_default(),
+            profile_name: pane
+                .map(|p| p.profile_name.clone())
+                .unwrap_or_else(|| "PowerShell".into()),
+            shell_kind: pane.map(|p| p.shell_kind).unwrap_or(ShellKind::Pwsh),
+            profiles: self.profile_summaries(),
+            last_command: pane.and_then(|p| p.last_command.clone()),
+            broadcast_active: active_tab.is_some_and(|t| t.broadcast_active),
+            zoom_active: active_tab.is_some_and(|t| t.zoomed_pane.is_some()),
+            log_highlight_active: self.config.terminal.log_highlight_enabled,
+            cols,
+            rows,
+            encoding: "UTF-8".into(),
+            toast_text: self.toast.as_ref().map(|t| t.message.clone()),
+        }
+    }
+
+    fn build_palette_items(&self) -> Vec<PaletteItem> {
+        let mut items = Vec::new();
+        for &action in KeyAction::ALL {
+            if action.tab_index().is_some() {
+                continue;
+            }
+            let badge = self.keymap.shortcut_badge(action);
+            items.push(PaletteItem::for_action(action, badge));
+        }
+        for theme in builtin_themes() {
+            items.push(PaletteItem::for_theme(theme.id, theme.name));
+        }
+        for prof in &self.config.profiles {
+            items.push(PaletteItem::for_profile(prof.id.clone(), prof.name.clone()));
+        }
+        if let Some(ws) = self.active_workspace() {
+            for tab in &ws.tabs {
+                items.push(PaletteItem::for_tab(
+                    tab.id.to_string(),
+                    self.resolve_tab_title(tab),
+                ));
+            }
+        }
+        for snip in &self.cached_snippets {
+            items.push(PaletteItem::for_snippet(
+                snip.id.to_string(),
+                snip.name.clone(),
+                snip.command.clone(),
+            ));
+        }
+        for host in &self.cached_ssh {
+            items.push(PaletteItem::for_ssh(
+                host.id.clone(),
+                host.alias.clone(),
+                host.host_name.clone(),
+            ));
+        }
+        items
+    }
+
+    // -----------------------------------------------------------------------
+    // Action handlers (global shortcuts, titlebar, sidebar, split, pane, overlays)
+    // -----------------------------------------------------------------------
+
+    fn handle_global_shortcuts(&mut self, ui: &mut Ui<'_>) -> bool {
+        let shortcuts: Vec<Shortcut> = ui.input().shortcuts.clone();
+        if shortcuts.is_empty() {
+            return false;
+        }
+
+        let overlay_open = self.palette_state.open
+            || self.settings_state.open
+            || self.ai_inline_state.open
+            || self.search_state.open;
+
+        for sc in shortcuts {
+            // Smart Ctrl+C: copy if active pane has a non-empty text selection, else pass `\x03` to shell.
+            if !overlay_open
+                && sc.mods.ctrl
+                && !sc.mods.shift
+                && !sc.mods.alt
+                && sc.key == CpuiKeyCode::Char('c')
+                && let Some(pid) = self.active_pane_id()
+                && let Some(session) = self.sessions.get(&pid)
+                && let Some(selected) = session.selection_to_string()
+                && !selected.is_empty()
+            {
+                ui.copy_text(selected);
+                session.clear_selection();
+                self.show_toast("已复制", ToastTone::Success);
+                return true;
+            }
+
+            let Some(chord) = cpui_shortcut_to_chord(sc) else {
+                continue;
+            };
+            let Some(action) = self.keymap.match_chord(&chord) else {
+                continue;
+            };
+
+            // When an overlay modal/input is open, only allow overlay toggles through.
+            if overlay_open
+                && !matches!(
+                    action,
+                    KeyAction::OpenCommandPalette
+                        | KeyAction::OpenSettings
+                        | KeyAction::OpenSearch
+                        | KeyAction::OpenAiInline
+                )
+            {
+                continue;
+            }
+
+            if matches!(action, KeyAction::NextTab | KeyAction::PrevTab) {
+                ui.take_key(Key::Tab);
+            }
+
+            self.dispatch_key_action(ui, action);
+            return true;
+        }
+
+        false
+    }
+
+    fn dispatch_key_action(&mut self, ui: &mut Ui<'_>, action: KeyAction) {
+        if let Some(tab_idx) = action.tab_index() {
+            self.switch_tab_index(tab_idx);
+            return;
+        }
+
+        match action {
+            KeyAction::NewTab => {
+                self.spawn_tab_in_active_workspace(None, None);
+            }
+            KeyAction::ClosePaneOrTab => {
+                if let Some(pid) = self.active_pane_id() {
+                    self.close_pane(pid);
+                }
+            }
+            KeyAction::NextTab => self.switch_tab_relative(1),
+            KeyAction::PrevTab => self.switch_tab_relative(-1),
+            KeyAction::SplitHorizontal => {
+                if let Some(pid) = self.active_pane_id() {
+                    self.split_pane(pid, SplitAxis::Horizontal);
+                }
+            }
+            KeyAction::SplitVertical => {
+                if let Some(pid) = self.active_pane_id() {
+                    self.split_pane(pid, SplitAxis::Vertical);
+                }
+            }
+            KeyAction::FocusPaneLeft => self.focus_pane_in_direction(FocusDirection::Left),
+            KeyAction::FocusPaneRight => self.focus_pane_in_direction(FocusDirection::Right),
+            KeyAction::FocusPaneUp => self.focus_pane_in_direction(FocusDirection::Up),
+            KeyAction::FocusPaneDown => self.focus_pane_in_direction(FocusDirection::Down),
+            KeyAction::ToggleZoomPane => self.toggle_zoom(),
+            KeyAction::ToggleBroadcast => self.toggle_broadcast(),
+            KeyAction::ToggleSidebar => {
+                let mut cfg = self.config.clone();
+                cfg.appearance.sidebar_visible = !cfg.appearance.sidebar_visible;
+                self.apply_config_update(cfg, true);
+            }
+            KeyAction::OpenCommandPalette => {
+                self.settings_state.close();
+                self.gutter_menu_state.close();
+                self.palette_state.toggle();
+            }
+            KeyAction::OpenSearch => {
+                if self.search_state.open {
+                    self.search_state.close();
+                    self.apply_search_to_active_pane();
+                } else {
+                    if self.ai_inline_state.open {
+                        self.cancel_active_ai();
+                        self.ai_inline_state.close();
+                    }
+                    self.search_state.open();
+                    self.apply_search_to_active_pane();
+                }
+            }
+            KeyAction::OpenAiInline => {
+                if self.ai_inline_state.open {
+                    self.cancel_active_ai();
+                    self.ai_inline_state.close();
+                } else {
+                    if self.search_state.open {
+                        self.search_state.close();
+                        self.apply_search_to_active_pane();
+                    }
+                    self.ai_inline_state.open(InlineAiMode::Generate);
+                }
+            }
+            KeyAction::OpenSettings => {
+                if self.settings_state.open {
+                    self.settings_state.close();
+                } else {
+                    self.palette_state.close();
+                    self.gutter_menu_state.close();
+                    self.settings_state.open_with(&self.config);
+                }
+            }
+            KeyAction::Copy => {
+                if let Some(pid) = self.active_pane_id()
+                    && let Some(session) = self.sessions.get(&pid)
+                    && let Some(text) = session.selection_to_string()
+                    && !text.is_empty()
+                {
+                    ui.copy_text(text);
+                    self.show_toast("已复制", ToastTone::Success);
+                }
+            }
+            KeyAction::Paste => {
+                if let Some(text) = ui.clipboard_text() {
+                    self.paste_to_active_or_broadcast(&text);
+                }
+            }
+            KeyAction::PrevCommand => {
+                if let Some(pid) = self.active_pane_id()
+                    && let Some(session) = self.sessions.get(&pid)
+                {
+                    session.jump_to_prev_command();
+                    if let Some(vs) = self.view_states.get_mut(&pid) {
+                        vs.bump_revision();
+                    }
+                }
+            }
+            KeyAction::NextCommand => {
+                if let Some(pid) = self.active_pane_id()
+                    && let Some(session) = self.sessions.get(&pid)
+                {
+                    session.jump_to_next_command();
+                    if let Some(vs) = self.view_states.get_mut(&pid) {
+                        vs.bump_revision();
+                    }
+                }
+            }
+            KeyAction::ZoomIn => {
+                let mut cfg = self.config.clone();
+                cfg.appearance.font_size = (cfg.appearance.font_size + 1.0).min(28.0);
+                self.apply_config_update(cfg, true);
+            }
+            KeyAction::ZoomOut => {
+                let mut cfg = self.config.clone();
+                cfg.appearance.font_size = (cfg.appearance.font_size - 1.0).max(9.0);
+                self.apply_config_update(cfg, true);
+            }
+            KeyAction::ZoomReset => {
+                let mut cfg = self.config.clone();
+                cfg.appearance.font_size = 13.5;
+                self.apply_config_update(cfg, true);
+            }
+            KeyAction::ToggleLogHighlight => {
+                let mut cfg = self.config.clone();
+                cfg.terminal.log_highlight_enabled = !cfg.terminal.log_highlight_enabled;
+                self.apply_config_update(cfg, true);
+            }
+            KeyAction::ClearTerminal => {
+                self.write_to_active_or_broadcast(b"\x0c");
+            }
+            KeyAction::NewWorkspace => {
+                let idx = self.workspaces.len() + 1;
+                self.create_workspace(format!("工作区 {idx}"));
+            }
+            KeyAction::ToggleQuake
+            | KeyAction::SwitchTab1
+            | KeyAction::SwitchTab2
+            | KeyAction::SwitchTab3
+            | KeyAction::SwitchTab4
+            | KeyAction::SwitchTab5
+            | KeyAction::SwitchTab6
+            | KeyAction::SwitchTab7
+            | KeyAction::SwitchTab8
+            | KeyAction::SwitchTab9 => {}
+        }
+    }
+
+    fn create_workspace(&mut self, name: String) {
+        let trimmed = name.trim();
+        let label = if trimmed.is_empty() {
+            format!("工作区 {}", self.workspaces.len() + 1)
+        } else {
+            trimmed.to_string()
+        };
+        let ws_id = Uuid::new_v4();
+        self.workspaces.push(WorkspaceRecord {
+            id: ws_id,
+            name: label,
+            tabs: Vec::new(),
+            active_tab_id: None,
+        });
+        self.active_workspace_id = ws_id;
+        self.spawn_tab_in_active_workspace(None, None);
+    }
+
+    fn handle_titlebar_actions(&mut self, ui: &mut Ui<'_>, actions: Vec<TitlebarAction>) {
+        for act in actions {
+            match act {
+                TitlebarAction::ToggleSidebar => {
+                    self.dispatch_key_action(ui, KeyAction::ToggleSidebar);
+                }
+                TitlebarAction::SwitchWorkspace(id) => {
+                    if self.workspaces.iter().any(|w| w.id == id) {
+                        self.active_workspace_id = id;
+                        self.sync_pane_focus();
+                    }
+                }
+                TitlebarAction::CreateWorkspace(name) => self.create_workspace(name),
+                TitlebarAction::NewTab(profile_id) => {
+                    self.spawn_tab_in_active_workspace(profile_id.as_deref(), None);
+                }
+                TitlebarAction::OpenCommandPalette => {
+                    self.dispatch_key_action(ui, KeyAction::OpenCommandPalette);
+                }
+                TitlebarAction::OpenAiInline => {
+                    self.dispatch_key_action(ui, KeyAction::OpenAiInline);
+                }
+                TitlebarAction::SplitHorizontal => {
+                    self.dispatch_key_action(ui, KeyAction::SplitHorizontal);
+                }
+                TitlebarAction::SplitVertical => {
+                    self.dispatch_key_action(ui, KeyAction::SplitVertical);
+                }
+                TitlebarAction::ToggleBroadcast => self.toggle_broadcast(),
+                TitlebarAction::ToggleZoom => self.toggle_zoom(),
+                TitlebarAction::OpenSettings => {
+                    self.dispatch_key_action(ui, KeyAction::OpenSettings);
+                }
+                TitlebarAction::MinimizeWindow => ui.minimize_window(),
+                TitlebarAction::ToggleMaximizeWindow => {
+                    ui.set_window_maximized(!ui.window_maximized());
+                }
+                TitlebarAction::CloseWindow => ui.request_close(),
+            }
+        }
+    }
+
+    fn handle_sidebar_actions(&mut self, ui: &mut Ui<'_>, actions: Vec<SidebarAction>) {
+        for act in actions {
+            match act {
+                SidebarAction::SwitchSection(sec) => {
+                    self.sidebar_state.section = sec;
+                }
+                SidebarAction::ResizeWidth(w) => {
+                    self.config.appearance.sidebar_width = w.clamp(180.0, 360.0);
+                }
+                SidebarAction::SwitchWorkspace(id) => {
+                    if self.workspaces.iter().any(|w| w.id == id) {
+                        self.active_workspace_id = id;
+                        self.sync_pane_focus();
+                    }
+                }
+                SidebarAction::CreateWorkspace(name) => self.create_workspace(name),
+                SidebarAction::RenameWorkspace { id, name } => {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty()
+                        && let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == id)
+                    {
+                        ws.name = trimmed.to_string();
+                    }
+                }
+                SidebarAction::DeleteWorkspace(id) => {
+                    if self.workspaces.len() > 1
+                        && let Some(pos) = self.workspaces.iter().position(|w| w.id == id)
+                    {
+                        let removed = self.workspaces.remove(pos);
+                        for tab in removed.tabs {
+                            for pid in tab.split_root.pane_ids() {
+                                self.close_pane_resources(pid);
+                            }
+                        }
+                        if self.active_workspace_id == id {
+                            self.active_workspace_id = self.workspaces[0].id;
+                        }
+                        self.sync_pane_focus();
+                    }
+                }
+                SidebarAction::SelectTab(id) => {
+                    if let Some(ws) = self.active_workspace_mut()
+                        && ws.tabs.iter().any(|t| t.id == id)
+                    {
+                        ws.active_tab_id = Some(id);
+                    }
+                    self.sync_pane_focus();
+                }
+                SidebarAction::PinTab { id, pinned } => {
+                    if let Some(ws) = self.active_workspace_mut()
+                        && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == id)
+                    {
+                        tab.pinned = pinned;
+                    }
+                }
+                SidebarAction::RenameTab { id, title } => {
+                    if let Some(ws) = self.active_workspace_mut()
+                        && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == id)
+                    {
+                        tab.custom_title = title.filter(|t| !t.trim().is_empty());
+                    }
+                }
+                SidebarAction::DuplicateTab(id) => self.duplicate_tab(id),
+                SidebarAction::CloseTab(id) => self.close_tab(id),
+                SidebarAction::CloseOtherTabs(id) => self.close_other_tabs(id),
+                SidebarAction::NewTab(profile_id) => {
+                    self.spawn_tab_in_active_workspace(profile_id.as_deref(), None);
+                }
+                SidebarAction::SnippetInsert(cmd) => self.insert_command_text(&cmd, false),
+                SidebarAction::SnippetRun(cmd) => self.insert_command_text(&cmd, true),
+                SidebarAction::SnippetSave(entry) => {
+                    if let Some(ref mut store) = self.snippet_store {
+                        if !store.update(entry.clone()) {
+                            store.add(entry);
+                        }
+                        let _ = store.save();
+                        self.cached_snippets = store.entries().to_vec();
+                    } else if let Some(existing) =
+                        self.cached_snippets.iter_mut().find(|s| s.id == entry.id)
+                    {
+                        *existing = entry;
+                    } else {
+                        self.cached_snippets.push(entry);
+                    }
+                    self.show_toast("已保存片段", ToastTone::Success);
+                }
+                SidebarAction::SnippetDelete(id) => {
+                    if let Some(ref mut store) = self.snippet_store {
+                        store.remove(id);
+                        let _ = store.save();
+                        self.cached_snippets = store.entries().to_vec();
+                    } else {
+                        self.cached_snippets.retain(|s| s.id != id);
+                    }
+                }
+                SidebarAction::HistoryInsert(cmd) => self.insert_command_text(&cmd, false),
+                SidebarAction::HistoryRun(cmd) => self.insert_command_text(&cmd, true),
+                SidebarAction::HistoryDelete(id) => {
+                    if let Some(ref mut store) = self.history_store {
+                        store.remove(id);
+                        let _ = store.save();
+                        self.cached_history = store.entries().to_vec();
+                    } else {
+                        self.cached_history.retain(|h| h.id != id);
+                    }
+                }
+                SidebarAction::HistoryClear => {
+                    if let Some(ref mut store) = self.history_store {
+                        store.clear();
+                        let _ = store.save();
+                    }
+                    self.cached_history.clear();
+                }
+                SidebarAction::SshConnect(host) => self.spawn_ssh_tab(&host),
+                SidebarAction::SshSave(host) => {
+                    if let Some(ref mut store) = self.ssh_store {
+                        store.upsert(host);
+                        let _ = store.save();
+                        self.cached_ssh = store.merged_with_discovered(&self.discovered_ssh);
+                    } else if let Some(existing) =
+                        self.cached_ssh.iter_mut().find(|h| h.id == host.id)
+                    {
+                        *existing = host;
+                    } else {
+                        self.cached_ssh.push(host);
+                    }
+                    self.show_toast("已保存主机", ToastTone::Success);
+                }
+                SidebarAction::SshDelete(id) => {
+                    if let Some(ref mut store) = self.ssh_store {
+                        store.remove(&id);
+                        let _ = store.save();
+                        self.cached_ssh = store.merged_with_discovered(&self.discovered_ssh);
+                    } else {
+                        self.cached_ssh.retain(|h| h.id != id);
+                    }
+                }
+                SidebarAction::SshToggleFavorite(id) => {
+                    if let Some(ref mut store) = self.ssh_store {
+                        store.toggle_favorite(&id);
+                        let _ = store.save();
+                        self.cached_ssh = store.merged_with_discovered(&self.discovered_ssh);
+                    } else if let Some(host) = self.cached_ssh.iter_mut().find(|h| h.id == id) {
+                        host.favorite = !host.favorite;
+                    }
+                }
+                SidebarAction::AiSend(prompt) => self.start_sidebar_ai_chat(prompt),
+                SidebarAction::AiCancel => self.cancel_active_ai(),
+                SidebarAction::AiToggleContext(on) => {
+                    let mut cfg = self.config.clone();
+                    cfg.ai.include_terminal_context = on;
+                    self.apply_config_update(cfg, true);
+                }
+                SidebarAction::AiClearChat => {
+                    self.cancel_active_ai();
+                    self.ai_messages.clear();
+                    self.ai_error = None;
+                }
+                SidebarAction::AiCodeCopy(code) => {
+                    ui.copy_text(code);
+                    self.show_toast("已复制", ToastTone::Success);
+                }
+                SidebarAction::AiCodeInsert(code) => self.insert_command_text(&code, false),
+                SidebarAction::AiCodeRun(code) => self.insert_command_text(&code, true),
+            }
+        }
+    }
+
+    fn handle_split_actions(&mut self, actions: Vec<SplitViewAction>) {
+        for act in actions {
+            match act {
+                SplitViewAction::FocusPane(pid) => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.active_pane_id = pid;
+                    }
+                    self.sync_pane_focus();
+                }
+                SplitViewAction::DragSplitter { path, ratio } => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.split_root.set_ratio(&path, ratio);
+                    }
+                }
+                SplitViewAction::ToggleZoom(pid) => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        if tab.zoomed_pane == Some(pid) {
+                            tab.zoomed_pane = None;
+                        } else {
+                            tab.zoomed_pane = Some(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_pane_actions(&mut self, ui: &mut Ui<'_>, actions: Vec<TerminalPaneAction>) {
+        let broadcast = self.active_tab().is_some_and(|t| t.broadcast_active);
+        let tab_panes: Vec<PaneId> = self
+            .active_tab()
+            .map(|t| t.split_root.pane_ids())
+            .unwrap_or_default();
+
+        for act in actions {
+            match act {
+                TerminalPaneAction::Focus(pid) => {
+                    let changed = self.active_pane_id() != Some(pid);
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.active_pane_id = pid;
+                    }
+                    if changed {
+                        self.sync_pane_focus();
+                    }
+                }
+                TerminalPaneAction::SendBytes { pane_id, bytes } => {
+                    if broadcast {
+                        for pid in &tab_panes {
+                            if let Some(s) = self.sessions.get(pid) {
+                                s.write_bytes(&bytes);
+                            }
+                        }
+                    } else if let Some(s) = self.sessions.get(&pane_id) {
+                        s.write_bytes(&bytes);
+                    }
+                }
+                TerminalPaneAction::SendPaste { pane_id, text } => {
+                    if broadcast {
+                        for pid in &tab_panes {
+                            if let Some(s) = self.sessions.get(pid) {
+                                s.send_paste(&text);
+                            }
+                        }
+                    } else if let Some(s) = self.sessions.get(&pane_id) {
+                        s.send_paste(&text);
+                    }
+                }
+                TerminalPaneAction::Resize {
+                    pane_id,
+                    cols,
+                    rows,
+                } => {
+                    if let Some(s) = self.sessions.get(&pane_id) {
+                        s.resize(cols, rows);
+                    }
+                    if let Some(pane) = self.panes.get_mut(&pane_id) {
+                        pane.last_cols = cols;
+                        pane.last_rows = rows;
+                    }
+                }
+                TerminalPaneAction::ScrollDelta { pane_id, lines } => {
+                    if let Some(s) = self.sessions.get(&pane_id) {
+                        s.scroll_display(lines);
+                    }
+                }
+                TerminalPaneAction::StartSelection {
+                    pane_id,
+                    col,
+                    row,
+                    side,
+                    ty,
+                } => {
+                    if let Some(s) = self.sessions.get(&pane_id) {
+                        s.start_selection(row, col, ty, side);
+                    }
+                }
+                TerminalPaneAction::UpdateSelection {
+                    pane_id,
+                    col,
+                    row,
+                    side,
+                } => {
+                    if let Some(s) = self.sessions.get(&pane_id) {
+                        s.update_selection(row, col, side);
+                    }
+                }
+                TerminalPaneAction::FinishSelection {
+                    pane_id,
+                    copy_to_clipboard,
+                } => {
+                    if copy_to_clipboard
+                        && let Some(s) = self.sessions.get(&pane_id)
+                        && let Some(text) = s.selection_to_string()
+                        && !text.is_empty()
+                    {
+                        ui.copy_text(text);
+                        self.show_toast("已复制", ToastTone::Success);
+                    }
+                }
+                TerminalPaneAction::ClearSelection(pane_id) => {
+                    if let Some(s) = self.sessions.get(&pane_id) {
+                        s.clear_selection();
+                    }
+                }
+                TerminalPaneAction::CopySelection(pane_id) => {
+                    if let Some(s) = self.sessions.get(&pane_id)
+                        && let Some(text) = s.selection_to_string()
+                        && !text.is_empty()
+                    {
+                        ui.copy_text(text);
+                        self.show_toast("已复制", ToastTone::Success);
+                    }
+                }
+                TerminalPaneAction::OpenLink { link, .. } => {
+                    self.open_detected_link(&link);
+                }
+                TerminalPaneAction::OpenGutterMenu {
+                    pane_id,
+                    mark,
+                    anchor,
+                } => {
+                    let has_output = self
+                        .sessions
+                        .get(&pane_id)
+                        .and_then(|s| s.copy_command_output(mark.command_id))
+                        .is_some_and(|o| !o.trim().is_empty());
+                    let cmd_text = mark.command_text.clone();
+                    self.gutter_menu_state
+                        .open(pane_id, mark, anchor, cmd_text, has_output);
+                }
+                TerminalPaneAction::ContextMenuPaste(pane_id) => {
+                    if let Some(text) = ui.clipboard_text() {
+                        if broadcast {
+                            self.paste_to_active_or_broadcast(&text);
+                        } else if let Some(s) = self.sessions.get(&pane_id) {
+                            s.send_paste(&text);
+                        }
+                    }
+                }
+                TerminalPaneAction::SplitPane { pane_id, axis } => {
+                    self.split_pane(pane_id, axis);
+                }
+                TerminalPaneAction::ClosePane(pane_id) => self.close_pane(pane_id),
+                TerminalPaneAction::ClearPane(pane_id) => {
+                    if let Some(s) = self.sessions.get(&pane_id) {
+                        s.write_bytes(b"\x0c");
+                    }
+                }
+                TerminalPaneAction::RequestRepaint => ui.request_repaint(),
+            }
+        }
+    }
+
+    fn open_detected_link(&mut self, link: &DetectedLink) {
+        if self.is_headless {
+            self.show_toast("已打开链接", ToastTone::Info);
+            return;
+        }
+        let target = link.windows_open_target();
+        let res = match &link.target {
+            LinkTarget::Url(url) => open_url_or_path(url),
+            LinkTarget::FilePath { line, col, .. } | LinkTarget::WslPath { line, col, .. } => {
+                open_file_in_editor(Path::new(&target), *line, *col, None)
+            }
+        };
+        if let Err(err) = res {
+            tracing::debug!(error = %err, target = %target, "failed to open link");
+            self.show_toast("打开失败", ToastTone::Error);
+        }
+    }
+
+    fn handle_statusbar_actions(&mut self, ui: &mut Ui<'_>, actions: Vec<StatusbarAction>) {
+        for act in actions {
+            match act {
+                StatusbarAction::CopyCwd(cwd) => {
+                    ui.copy_text(cwd);
+                    self.show_toast("已复制路径", ToastTone::Success);
+                }
+                StatusbarAction::RevealCwdInExplorer(cwd) => {
+                    if !self.is_headless {
+                        let _ = reveal_in_explorer(Path::new(&cwd));
+                    }
+                }
+                StatusbarAction::DiagnoseLastError(cmd_id) => {
+                    if let Some(pid) = self.active_pane_id() {
+                        self.start_diagnose_command(pid, cmd_id);
+                    }
+                }
+                StatusbarAction::ToggleBroadcast => self.toggle_broadcast(),
+                StatusbarAction::ToggleZoom => self.toggle_zoom(),
+                StatusbarAction::ToggleLogHighlight => {
+                    self.dispatch_key_action(ui, KeyAction::ToggleLogHighlight);
+                }
+                StatusbarAction::OpenSettings => {
+                    self.dispatch_key_action(ui, KeyAction::OpenSettings);
+                }
+                StatusbarAction::SwitchProfile(profile_id) => {
+                    self.spawn_tab_in_active_workspace(Some(&profile_id), None);
+                }
+            }
+        }
+    }
+
+    fn handle_overlay_actions(&mut self, ui: &mut Ui<'_>, actions: Vec<OverlayAction>) {
+        for act in actions {
+            match act {
+                OverlayAction::SearchQueryChanged {
+                    query,
+                    regex_enabled,
+                    case_sensitive,
+                } => {
+                    self.search_state.query = query;
+                    self.search_state.regex_enabled = regex_enabled;
+                    self.search_state.case_sensitive = case_sensitive;
+                    self.apply_search_to_active_pane();
+                }
+                OverlayAction::SearchNext => {
+                    if let Some(pid) = self.active_pane_id()
+                        && let Some(s) = self.sessions.get(&pid)
+                    {
+                        s.search_next();
+                        let (cur, total, _, _) = s.search_status();
+                        self.search_state.current_match = cur.unwrap_or(0);
+                        self.search_state.match_count = total;
+                        if let Some(vs) = self.view_states.get_mut(&pid) {
+                            vs.bump_revision();
+                        }
+                    }
+                }
+                OverlayAction::SearchPrev => {
+                    if let Some(pid) = self.active_pane_id()
+                        && let Some(s) = self.sessions.get(&pid)
+                    {
+                        s.search_prev();
+                        let (cur, total, _, _) = s.search_status();
+                        self.search_state.current_match = cur.unwrap_or(0);
+                        self.search_state.match_count = total;
+                        if let Some(vs) = self.view_states.get_mut(&pid) {
+                            vs.bump_revision();
+                        }
+                    }
+                }
+                OverlayAction::SearchClose => {
+                    self.search_state.close();
+                    self.apply_search_to_active_pane();
+                }
+                OverlayAction::AiInlineModeChanged(mode) => {
+                    self.ai_inline_state.mode = mode;
+                }
+                OverlayAction::AiInlineSubmit { mode, prompt } => {
+                    self.start_inline_ai(mode, prompt);
+                }
+                OverlayAction::AiInlineCancel => self.cancel_active_ai(),
+                OverlayAction::AiInlineExecute(cmd) => {
+                    self.insert_command_text(&cmd, true);
+                    self.ai_inline_state.close();
+                }
+                OverlayAction::AiInlineInsert(cmd) => {
+                    self.insert_command_text(&cmd, false);
+                    self.ai_inline_state.close();
+                }
+                OverlayAction::AiInlineCopy(cmd) => {
+                    ui.copy_text(cmd);
+                    self.show_toast("已复制", ToastTone::Success);
+                }
+                OverlayAction::AiInlineClose => {
+                    self.cancel_active_ai();
+                    self.ai_inline_state.close();
+                }
+                OverlayAction::GutterCopyCommand {
+                    pane_id,
+                    command_id,
+                } => {
+                    if let Some(rec) = self
+                        .sessions
+                        .get(&pane_id)
+                        .and_then(|s| s.command_records().into_iter().find(|r| r.id == command_id))
+                    {
+                        ui.copy_text(rec.command_text);
+                        self.show_toast("已复制命令", ToastTone::Success);
+                    }
+                    self.gutter_menu_state.close();
+                }
+                OverlayAction::GutterCopyOutput {
+                    pane_id,
+                    command_id,
+                } => {
+                    if let Some(output) = self
+                        .sessions
+                        .get(&pane_id)
+                        .and_then(|s| s.copy_command_output(command_id))
+                    {
+                        ui.copy_text(output);
+                        self.show_toast("已复制输出", ToastTone::Success);
+                    }
+                    self.gutter_menu_state.close();
+                }
+                OverlayAction::GutterRerun {
+                    pane_id,
+                    command_id,
+                } => {
+                    if let Some(rec) = self
+                        .sessions
+                        .get(&pane_id)
+                        .and_then(|s| s.command_records().into_iter().find(|r| r.id == command_id))
+                        && let Some(s) = self.sessions.get(&pane_id)
+                    {
+                        let mut bytes = rec.command_text.into_bytes();
+                        bytes.push(b'\r');
+                        s.write_bytes(&bytes);
+                    }
+                    self.gutter_menu_state.close();
+                }
+                OverlayAction::GutterAiDiagnose {
+                    pane_id,
+                    command_id,
+                } => {
+                    self.gutter_menu_state.close();
+                    self.start_diagnose_command(pane_id, command_id);
+                }
+                OverlayAction::GutterClose => {
+                    self.gutter_menu_state.close();
+                }
+            }
+        }
+    }
+
+    fn handle_palette_selection(&mut self, ui: &mut Ui<'_>, sel: PaletteSelection) {
+        if let Some(action) = sel.action {
+            self.dispatch_key_action(ui, action);
+            return;
+        }
+        match sel.category {
+            PaletteCategory::Theme => {
+                if let Some(theme_id) = sel.id.strip_prefix("theme:") {
+                    let mut cfg = self.config.clone();
+                    cfg.appearance.theme_id = theme_id.to_string();
+                    self.apply_config_update(cfg, true);
+                    self.settings_state.sync_from_config(&self.config);
+                }
+            }
+            PaletteCategory::Profile => {
+                if let Some(pid) = sel.id.strip_prefix("profile:") {
+                    self.spawn_tab_in_active_workspace(Some(pid), None);
+                }
+            }
+            PaletteCategory::Tab => {
+                if let Some(raw_id) = sel.id.strip_prefix("tab:")
+                    && let Ok(tab_id) = Uuid::parse_str(raw_id)
+                {
+                    if let Some(ws) = self.active_workspace_mut()
+                        && ws.tabs.iter().any(|t| t.id == tab_id)
+                    {
+                        ws.active_tab_id = Some(tab_id);
+                    }
+                    self.sync_pane_focus();
+                }
+            }
+            PaletteCategory::Snippet => {
+                if let Some(raw_id) = sel.id.strip_prefix("snippet:")
+                    && let Ok(snip_id) = Uuid::parse_str(raw_id)
+                    && let Some(snip) = self.cached_snippets.iter().find(|s| s.id == snip_id).cloned()
+                {
+                    self.insert_command_text(&snip.command, snip.auto_run);
+                }
+            }
+            PaletteCategory::Ssh => {
+                if let Some(host_id) = sel.id.strip_prefix("ssh:")
+                    && let Some(host) = self.cached_ssh.iter().find(|h| h.id == host_id).cloned()
+                {
+                    self.spawn_ssh_tab(&host);
+                }
+            }
+            PaletteCategory::Action => {}
+        }
+    }
+
+    fn handle_settings_action(&mut self, act: SettingsAction) {
+        match act {
+            SettingsAction::Save(cfg) => {
+                self.apply_config_update(cfg, true);
+            }
+            SettingsAction::OpenConfigFile => {
+                if !self.is_headless
+                    && let Some(ref mgr) = self.config_mgr
+                {
+                    let path = mgr.paths().config_file();
+                    let _ = open_file_in_editor(&path, None, None, None);
+                }
+            }
+            SettingsAction::ReloadConfig => {
+                if let Some(ref mut mgr) = self.config_mgr {
+                    match mgr.reload_from_disk() {
+                        Ok(cfg) => {
+                            self.apply_config_update(cfg, false);
+                            self.settings_state.sync_from_config(&self.config);
+                            self.show_toast("配置已重载", ToastTone::Success);
+                        }
+                        Err(_) => {
+                            self.show_toast("配置语法错误", ToastTone::Error);
+                        }
+                    }
+                }
+            }
+            SettingsAction::Close => {
+                self.settings_state.close();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic headless demo data seeding
+    // -----------------------------------------------------------------------
+
+    fn populate_demo_workspaces(&mut self) {
+        let ws1_id = Uuid::new_v4();
+        let ws2_id = Uuid::new_v4();
+
+        let pwsh_prof = self.resolve_profile(Some("pwsh"));
+        let wsl_prof = self.resolve_profile(Some("wsl-ubuntu"));
+
+        // Tab 1: Pinned 2-pane horizontal split (left: OSC 133 + TrueColor + CJK + URL/path + failed cmd; right: live logs + box drawing)
+        let left_pid = PaneId::new();
+        let right_pid = PaneId::new();
+        let opts = self.current_session_options();
+
+        let left_sess = TerminalSession::new_headless_with_options(
+            left_pid,
+            62,
+            34,
+            opts.clone(),
+            None,
+        );
+        let left_stream = concat!(
+            "\x1b]7;file://localhost/E:/LovelyShell\x07",
+            "\x1b]133;A\x07\x1b[38;2;110;168;254mPS E:\\LovelyShell>\x1b[0m \x1b]133;B\x07",
+            "cargo test --workspace\r\n",
+            "\x1b]633;E;cargo test --workspace\x07\x1b]133;C\x07",
+            "   \x1b[1;38;2;115;201;145mCompiling\x1b[0m lovely-ui v0.1.0\r\n",
+            "    \x1b[1;38;2;115;201;145mFinished\x1b[0m `test` profile in 1.42s\r\n",
+            "     \x1b[38;2;125;207;255mRunning\x1b[0m 58 tests · 全部通过\r\n",
+            "     路径: crates/lovely-ui/src/app.rs:42:5\r\n",
+            "     文档: https://docs.rs/cpui/0.4.3\r\n",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;A\x07\x1b[38;2;110;168;254mPS E:\\LovelyShell>\x1b[0m \x1b]133;B\x07",
+            "cargo clippy --all-targets\r\n",
+            "\x1b]633;E;cargo clippy --all-targets\x07\x1b]133;C\x07",
+            "2026-12-30T13:30:04Z ERROR 端口占用 127.0.0.1:8080\r\n",
+            "2026-12-30T13:30:04Z WARN  后台残留 (status=503)\r\n",
+            "\x1b]133;D;1\x07",
+            "\x1b]133;A\x07\x1b[38;2;110;168;254mPS E:\\LovelyShell>\x1b[0m \x1b]133;B\x07"
+        );
+        left_sess.feed_bytes(left_stream.as_bytes());
+
+        let right_sess = TerminalSession::new_headless_with_options(
+            right_pid,
+            48,
+            34,
+            opts.clone(),
+            None,
+        );
+        let right_stream = concat!(
+            "\x1b]7;file://localhost/E:/LovelyShell\x07",
+            "┌──────── 服务运行状态 ────────┐\r\n",
+            "│ 节点 127.0.0.1:8080  12ms    │\r\n",
+            "│ 状态 运行中          UTF-8   │\r\n",
+            "└──────────────────────────────┘\r\n",
+            "2026-12-30T13:30:01Z INFO  127.0.0.1:8080\r\n",
+            "2026-12-30T13:30:02Z DEBUG 主题 薄雾暮色\r\n",
+            "2026-12-30T13:30:03Z WARN  缓存命中率 72%\r\n",
+            "2026-12-30T13:30:05Z ERROR HTTP/1.1 503 超时\r\n"
+        );
+        right_sess.feed_bytes(right_stream.as_bytes());
+
+        let left_tag = self.allocate_tag();
+        let right_tag = self.allocate_tag();
+        let left_last = left_sess.last_finished_command().map(|r| LastCommandStatus {
+            command_id: r.id,
+            command_text: r.command_text,
+            running: false,
+            exit_code: r.exit_code,
+            duration_ms: Some(1_840),
+        });
+
+        self.panes.insert(
+            left_pid,
+            PaneRecord {
+                custom_area_tag: left_tag,
+                profile_id: pwsh_prof.id.clone(),
+                profile_name: pwsh_prof.name.clone(),
+                shell_kind: ShellKind::Pwsh,
+                wsl_distro: None,
+                fallback_cwd: Some("E:\\LovelyShell".into()),
+                override_title: None,
+                has_unread_bell: false,
+                last_git_cwd: Some("E:\\LovelyShell".into()),
+                last_command: left_last,
+                last_cols: 62,
+                last_rows: 34,
+            },
+        );
+        self.sessions.insert(left_pid, left_sess);
+        self.view_states.insert(left_pid, TerminalViewState::new());
+
+        self.panes.insert(
+            right_pid,
+            PaneRecord {
+                custom_area_tag: right_tag,
+                profile_id: pwsh_prof.id.clone(),
+                profile_name: pwsh_prof.name.clone(),
+                shell_kind: ShellKind::Pwsh,
+                wsl_distro: None,
+                fallback_cwd: Some("E:\\LovelyShell".into()),
+                override_title: Some("日志监视".into()),
+                has_unread_bell: false,
+                last_git_cwd: Some("E:\\LovelyShell".into()),
+                last_command: None,
+                last_cols: 48,
+                last_rows: 34,
+            },
+        );
+        self.sessions.insert(right_pid, right_sess);
+        self.view_states.insert(right_pid, TerminalViewState::new());
+
+        let tab1_id = Uuid::new_v4();
+        let tab1 = TabRecord {
+            id: tab1_id,
+            custom_title: Some("PowerShell 7".into()),
+            pinned: true,
+            split_root: SplitNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.56,
+                first: Box::new(SplitNode::leaf(left_pid)),
+                second: Box::new(SplitNode::leaf(right_pid)),
+            },
+            active_pane_id: left_pid,
+            zoomed_pane: None,
+            broadcast_active: false,
+            split_drag: SplitDragState::new(),
+        };
+
+        // Tab 2: WSL · Ubuntu
+        let wsl_pid = self.create_pane_session(&wsl_prof, Some("/home/dev/lovelyshell".into()), Some("WSL · Ubuntu".into()));
+        let tab2_id = Uuid::new_v4();
+        let tab2 = TabRecord {
+            id: tab2_id,
+            custom_title: Some("WSL · Ubuntu".into()),
+            pinned: false,
+            split_root: SplitNode::leaf(wsl_pid),
+            active_pane_id: wsl_pid,
+            zoomed_pane: None,
+            broadcast_active: false,
+            split_drag: SplitDragState::new(),
+        };
+
+        // Tab 3: SSH · prod-api
+        let ssh_pid = self.create_pane_session(&pwsh_prof, None, Some("SSH · prod-api".into()));
+        if let Some(p) = self.panes.get_mut(&ssh_pid) {
+            p.shell_kind = ShellKind::Custom;
+        }
+        let tab3_id = Uuid::new_v4();
+        let tab3 = TabRecord {
+            id: tab3_id,
+            custom_title: Some("SSH · prod-api".into()),
+            pinned: false,
+            split_root: SplitNode::leaf(ssh_pid),
+            active_pane_id: ssh_pid,
+            zoomed_pane: None,
+            broadcast_active: false,
+            split_drag: SplitDragState::new(),
+        };
+
+        // Workspace 2: 生产运维
+        let ops_pid = self.create_pane_session(&pwsh_prof, Some("C:\\Ops".into()), Some("运维控制台".into()));
+        let ops_tab_id = Uuid::new_v4();
+
+        self.workspaces = vec![
+            WorkspaceRecord {
+                id: ws1_id,
+                name: "默认工作区".into(),
+                tabs: vec![tab1, tab2, tab3],
+                active_tab_id: Some(tab1_id),
+            },
+            WorkspaceRecord {
+                id: ws2_id,
+                name: "生产运维".into(),
+                tabs: vec![TabRecord {
+                    id: ops_tab_id,
+                    custom_title: Some("运维控制台".into()),
+                    pinned: false,
+                    split_root: SplitNode::leaf(ops_pid),
+                    active_pane_id: ops_pid,
+                    zoomed_pane: None,
+                    broadcast_active: false,
+                    split_drag: SplitDragState::new(),
+                }],
+                active_tab_id: Some(ops_tab_id),
+            },
+        ];
+        self.active_workspace_id = ws1_id;
+    }
+}
+
+impl App for LovelyApp {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        let waker = app.waker();
+        let _ = self.waker_slot.set(waker.clone());
+        self.wake_pending.store(false, Ordering::Release);
+
+        if !self.is_headless {
+            self.init_desktop_on_main(waker);
+
+            if self.desktop.hide_requested {
+                self.desktop.hide_requested = false;
+                app.hide_window(Window::MAIN);
+            }
+
+            if let Some(ref single) = self.desktop.single_instance {
+                let activations = single.poll_activations();
+                for act in activations {
+                    let cwd_arg = act
+                        .args
+                        .iter()
+                        .skip(1)
+                        .find_map(|a| {
+                            let s = a.to_string_lossy();
+                            let p = Path::new(s.as_ref());
+                            if p.is_dir() {
+                                Some(s.into_owned())
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            if act.cwd.is_dir() {
+                                Some(act.cwd.to_string_lossy().into_owned())
+                            } else {
+                                None
+                            }
+                        });
+                    self.spawn_tab_in_active_workspace(None, cwd_arg);
+                    app.focus_window_with_token(Window::MAIN, act.activation_token.as_deref());
+                }
+            }
+
+            if let Some(ref tray) = self.desktop.tray {
+                for ev in tray.poll_events() {
+                    match ev {
+                        TrayEvent::ToggleWindow => {
+                            toggle_window_visibility(app, Window::MAIN);
+                        }
+                        TrayEvent::NewTab => {
+                            app.focus_window(Window::MAIN);
+                            self.spawn_tab_in_active_workspace(None, None);
+                        }
+                        TrayEvent::OpenSettings => {
+                            app.focus_window(Window::MAIN);
+                            self.settings_state.open_with(&self.config);
+                        }
+                        TrayEvent::Quit => {
+                            self.save_session_state();
+                            self.force_quit = true;
+                            if let Some(ref notif) = self.desktop.notifications {
+                                notif.clear();
+                            }
+                            for s in self.sessions.values() {
+                                s.kill();
+                            }
+                            app.quit();
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref mut hk) = self.desktop.hotkeys {
+                for ev in hk.poll_events() {
+                    if ev == HotkeyEvent::QuakeToggle {
+                        toggle_window_visibility(app, Window::MAIN);
+                    }
+                }
+            }
+
+            if let Some(ref notif) = self.desktop.notifications {
+                for click in notif.poll_clicked() {
+                    app.focus_window(Window::MAIN);
+                    if let Some(raw) = click.pane_id
+                        && let Ok(uuid) = Uuid::parse_str(&raw)
+                    {
+                        self.focus_pane_globally(PaneId(uuid));
+                    }
+                }
+            }
+        }
+
+        self.drain_config_events();
+        self.drain_terminal_events();
+        self.drain_ai_stream();
+
+        if app.windows().is_empty()
+            && (self.force_quit
+                || self.is_headless
+                || !self.config.window.minimize_to_tray
+                || self.desktop.tray.is_none())
+        {
+            self.save_session_state();
+            app.quit();
+        }
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        self.save_session_state();
+        if !self.is_headless
+            && !self.force_quit
+            && self.config.window.minimize_to_tray
+            && self.desktop.tray.is_some()
+        {
+            self.desktop.hide_requested = true;
+            if let Some(w) = self.waker_slot.get() {
+                w.wake();
+            }
+            return false;
+        }
+        for session in self.sessions.values() {
+            session.kill();
+        }
+        true
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Keep CPUI theme synced atomically with active LovelyShell palette (disable
+        // `MotionEffect::Feedback` theme crossfade so built-in CPUI buttons never desync
+        // from `UiTokens` on dark <-> light switches).
+        ui.set_theme(
+            self.tokens
+                .to_cpui_theme()
+                .with_motion_effect(MotionEffect::Feedback, false),
+        );
+        self.window_focused = ui.window_focused();
+
+        // Flush clipboard writes triggered by OSC 52.
+        if let Some(text) = self.pending_clipboard_copy.take() {
+            ui.copy_text(text);
+        }
+
+        // Apply Win11 DWM rounded corners, dark titlebar, backdrop material & opacity.
+        if !self.is_headless {
+            let hwnd = extract_hwnd(ui);
+            if hwnd != 0 {
+                let opacity_bucket = (self.config.appearance.window_opacity * 100.0).round() as u8;
+                let desired = (
+                    hwnd,
+                    self.palette.is_dark,
+                    self.config.appearance.backdrop,
+                    opacity_bucket,
+                );
+                if self.desktop.last_dwm_state != Some(desired) {
+                    apply_window_appearance(
+                        hwnd,
+                        self.palette.is_dark,
+                        self.config.appearance.backdrop,
+                        self.config.appearance.window_opacity,
+                    );
+                    self.desktop.last_dwm_state = Some(desired);
+                }
+            }
+        }
+
+        // Expire transient toast cleanly.
+        if let Some(ref toast) = self.toast {
+            if toast.is_expired() {
+                self.toast = None;
+            } else {
+                ui.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+
+        // Poll background channels on frames driven by UI input too.
+        self.drain_config_events();
+        self.drain_terminal_events();
+        self.drain_ai_stream();
+
+        let shortcut_consumed = self.handle_global_shortcuts(ui);
+        let overlay_blocks_terminal = self.palette_state.open
+            || self.settings_state.open
+            || self.ai_inline_state.open
+            || self.search_state.open
+            || self.gutter_menu_state.open
+            || self.titlebar_state.workspace_menu_open
+            || self.titlebar_state.profile_menu_open;
+        let terminal_input_blocked = overlay_blocks_terminal || shortcut_consumed;
+
+        // Build per-frame view models.
+        let titlebar_view = self.build_titlebar_view(ui);
+        let sidebar_tabs = self.build_sidebar_tabs();
+        let workspace_summaries = self.workspace_summaries();
+        let profile_summaries = self.profile_summaries();
+        let snippet_tags = collect_snippet_tags(&self.cached_snippets);
+        let statusbar_view = self.build_statusbar_view();
+
+        let mut titlebar_actions = Vec::new();
+        let mut sidebar_actions = Vec::new();
+        let mut split_actions = Vec::new();
+        let mut pane_actions = Vec::new();
+        let mut statusbar_actions = Vec::new();
+
+        self.paint_jobs.clear();
+
+        // Root layout: Titlebar -> (Sidebar | Main Split Viewport) -> Statusbar
+        ui.column()
+            .fill()
+            .bg(self.tokens.chrome_bg)
+            .children(|ui| {
+                titlebar_actions =
+                    render_titlebar(ui, &titlebar_view, &mut self.titlebar_state, &self.tokens);
+
+                ui.row()
+                    .w_fill()
+                    .h(Sizing::FILL)
+                    .bg(self.tokens.surface_bg)
+                    .children(|ui| {
+                        if self.config.appearance.sidebar_visible {
+                            let ai_streaming = matches!(
+                                self.active_ai.as_ref().map(|a| &a.target),
+                                Some(AiStreamTarget::SidebarChat { .. })
+                            );
+                            let sb_view = SidebarView {
+                                width: self.config.appearance.sidebar_width,
+                                workspaces: &workspace_summaries,
+                                active_workspace_id: Some(self.active_workspace_id),
+                                tabs: &sidebar_tabs,
+                                profiles: &profile_summaries,
+                                snippets: &self.cached_snippets,
+                                snippet_tags: &snippet_tags,
+                                history: &self.cached_history,
+                                ssh_hosts: &self.cached_ssh,
+                                ai_messages: &self.ai_messages,
+                                ai_streaming,
+                                ai_include_context: self.config.ai.include_terminal_context,
+                                ai_model_name: &self.config.ai.model,
+                                ai_error: self.ai_error.as_deref(),
+                            };
+                            sidebar_actions =
+                                render_sidebar(ui, &sb_view, &mut self.sidebar_state, &self.tokens);
+                        }
+
+                        // Main recursive split-pane terminal viewport
+                        ui.column()
+                            .w(Sizing::FILL)
+                            .h_fill()
+                            .p(4)
+                            .bg(self.tokens.surface_bg)
+                            .children(|ui| {
+                                if let Some(active_ws_pos) = self
+                                    .workspaces
+                                    .iter()
+                                    .position(|w| w.id == self.active_workspace_id)
+                                    && let Some(active_tab_pos) = self.workspaces[active_ws_pos]
+                                        .active_tab_id
+                                        .and_then(|tid| {
+                                            self.workspaces[active_ws_pos]
+                                                .tabs
+                                                .iter()
+                                                .position(|t| t.id == tid)
+                                        })
+                                        .or_else(|| {
+                                            (!self.workspaces[active_ws_pos].tabs.is_empty())
+                                                .then_some(0)
+                                        })
+                                {
+                                    let tab =
+                                        &mut self.workspaces[active_ws_pos].tabs[active_tab_pos];
+                                    let active_pid = tab.active_pane_id;
+                                    let pane_ids = tab.split_root.pane_ids();
+                                    let mut metas = HashMap::with_capacity(pane_ids.len());
+                                    for pid in pane_ids {
+                                        if let Some(pane) = self.panes.get(&pid) {
+                                            let rev = self
+                                                .sessions
+                                                .get(&pid)
+                                                .map(|s| s.revision())
+                                                .unwrap_or(1);
+                                            let cwd = self
+                                                .sessions
+                                                .get(&pid)
+                                                .and_then(|s| s.cwd())
+                                                .or_else(|| pane.fallback_cwd.clone());
+                                            metas.insert(
+                                                pid,
+                                                TerminalPaneMeta {
+                                                    pane_id: pid,
+                                                    custom_area_tag: pane.custom_area_tag,
+                                                    focused: pid == active_pid,
+                                                    revision: rev,
+                                                    title: pane.profile_name.clone(),
+                                                    cwd,
+                                                    wsl_distro: pane.wsl_distro.clone(),
+                                                    font_family: self
+                                                        .config
+                                                        .appearance
+                                                        .font_family
+                                                        .clone(),
+                                                    font_size: self.config.appearance.font_size,
+                                                    line_height: self.config.appearance.line_height,
+                                                    cursor_blink: self.config.terminal.cursor_blink,
+                                                    inactive_dim: if self.palette.is_dark {
+                                                        self.config.appearance.inactive_pane_dim
+                                                    } else {
+                                                        self.config.appearance.inactive_pane_dim
+                                                            * 0.45
+                                                    },
+                                                    copy_on_select: self
+                                                        .config
+                                                        .terminal
+                                                        .copy_on_select,
+                                                    right_click_paste: self
+                                                        .config
+                                                        .terminal
+                                                        .right_click_paste,
+                                                    padding_x: self.config.appearance.padding_x,
+                                                    padding_y: self.config.appearance.padding_y,
+                                                },
+                                            );
+                                        }
+                                    }
+
+                                    let res = render_split_tree(
+                                        ui,
+                                        &tab.split_root,
+                                        tab.zoomed_pane,
+                                        tab.broadcast_active,
+                                        &mut tab.split_drag,
+                                        &metas,
+                                        &self.sessions,
+                                        &mut self.view_states,
+                                        &self.tokens,
+                                        &self.palette,
+                                        self.config.terminal.cursor_style,
+                                        terminal_input_blocked,
+                                    );
+                                    split_actions = res.actions;
+                                    pane_actions = res.pane_actions;
+                                    for job in res.paint_jobs {
+                                        self.paint_jobs.insert(job.tag, job);
+                                    }
+                                }
+                            });
+                    });
+
+                statusbar_actions = render_statusbar(ui, &statusbar_view, &self.tokens);
+            });
+
+        // Floating overlays (Z-ordered: search -> AI inline -> gutter menu -> toast -> palette -> settings)
+        let mut overlay_actions = Vec::new();
+        overlay_actions.extend(render_search_bar(ui, &mut self.search_state, &self.tokens));
+        overlay_actions.extend(render_ai_inline_overlay(
+            ui,
+            &mut self.ai_inline_state,
+            &self.tokens,
+        ));
+        overlay_actions.extend(render_gutter_menu(ui, &self.gutter_menu_state, &self.tokens));
+        if let Some(ref toast) = self.toast {
+            render_toast(ui, toast, &self.tokens);
+        }
+
+        let palette_selection = if self.palette_state.open {
+            let items = self.build_palette_items();
+            render_command_palette(ui, &mut self.palette_state, &items, &self.tokens)
+        } else {
+            None
+        };
+
+        let settings_action =
+            render_settings_modal(ui, &mut self.settings_state, &self.tokens);
+
+        // Apply all collected actions cleanly after layout declaration.
+        self.handle_titlebar_actions(ui, titlebar_actions);
+        self.handle_sidebar_actions(ui, sidebar_actions);
+        self.handle_split_actions(split_actions);
+        self.handle_pane_actions(ui, pane_actions);
+        self.handle_statusbar_actions(ui, statusbar_actions);
+        self.handle_overlay_actions(ui, overlay_actions);
+        if let Some(sel) = palette_selection {
+            self.handle_palette_selection(ui, sel);
+        }
+        if let Some(act) = settings_action {
+            self.handle_settings_action(act);
+        }
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        if let Some(job) = self.paint_jobs.get(&tag) {
+            paint_terminal_pane(frame, rect, job);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Utility & conversion helpers
+// ---------------------------------------------------------------------------
+
+fn build_coalesced_wake_fn(
+    waker_slot: Arc<OnceLock<Waker>>,
+    wake_pending: Arc<AtomicBool>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        if !wake_pending.swap(true, Ordering::AcqRel)
+            && let Some(waker) = waker_slot.get()
+        {
+            waker.wake();
+        }
+    })
+}
+
+fn short_cwd_leaf(cwd: &str) -> Option<String> {
+    let trimmed = cwd.trim().trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn collect_snippet_tags(snippets: &[SnippetEntry]) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for s in snippets {
+        for tag in &s.tags {
+            let t = tag.trim();
+            if !t.is_empty() {
+                set.insert(t.to_string());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn cpui_shortcut_to_chord(sc: Shortcut) -> Option<KeyChord> {
+    let mods = ConfigModifiers {
+        ctrl: sc.mods.ctrl || sc.mods.cmd,
+        shift: sc.mods.shift,
+        alt: sc.mods.alt,
+        super_key: false,
+    };
+    let key = match sc.key {
+        CpuiKeyCode::Char(c) => match c {
+            'a'..='z' | 'A'..='Z' => ConfigKeyCode::Letter(c.to_ascii_uppercase()),
+            '0'..='9' => ConfigKeyCode::Digit((c as u8) - b'0'),
+            '+' => ConfigKeyCode::Plus,
+            '-' => ConfigKeyCode::Minus,
+            '=' => ConfigKeyCode::Equals,
+            ',' => ConfigKeyCode::Comma,
+            '.' => ConfigKeyCode::Period,
+            '/' => ConfigKeyCode::Slash,
+            '\\' => ConfigKeyCode::Backslash,
+            '`' => ConfigKeyCode::Backtick,
+            ';' => ConfigKeyCode::Semicolon,
+            '\'' => ConfigKeyCode::Quote,
+            '[' => ConfigKeyCode::LeftBracket,
+            ']' => ConfigKeyCode::RightBracket,
+            _ => return None,
+        },
+        CpuiKeyCode::Named(named) => match named {
+            Key::Tab => ConfigKeyCode::Tab,
+            Key::Enter => ConfigKeyCode::Enter,
+            Key::Escape => ConfigKeyCode::Escape,
+            Key::Backspace => ConfigKeyCode::Backspace,
+            Key::Delete => ConfigKeyCode::Delete,
+            Key::Insert => ConfigKeyCode::Insert,
+            Key::Space => ConfigKeyCode::Space,
+            Key::Home => ConfigKeyCode::Home,
+            Key::End => ConfigKeyCode::End,
+            Key::PageUp => ConfigKeyCode::PageUp,
+            Key::PageDown => ConfigKeyCode::PageDown,
+            Key::Up => ConfigKeyCode::Up,
+            Key::Down => ConfigKeyCode::Down,
+            Key::Left => ConfigKeyCode::Left,
+            Key::Right => ConfigKeyCode::Right,
+            Key::F1 => ConfigKeyCode::F(1),
+            Key::F2 => ConfigKeyCode::F(2),
+            Key::F3 => ConfigKeyCode::F(3),
+            Key::F4 => ConfigKeyCode::F(4),
+            Key::F5 => ConfigKeyCode::F(5),
+            Key::F6 => ConfigKeyCode::F(6),
+            Key::F7 => ConfigKeyCode::F(7),
+            Key::F8 => ConfigKeyCode::F(8),
+            Key::F9 => ConfigKeyCode::F(9),
+            Key::F10 => ConfigKeyCode::F(10),
+            Key::F11 => ConfigKeyCode::F(11),
+            Key::F12 => ConfigKeyCode::F(12),
+            _ => return None,
+        },
+    };
+    Some(KeyChord::new(mods, key))
+}
+
+fn demo_profiles() -> Vec<ShellProfile> {
+    vec![
+        ShellProfile {
+            id: "pwsh".into(),
+            name: "PowerShell 7".into(),
+            shell_kind: ShellKind::Pwsh,
+            program: "pwsh.exe".into(),
+            ..ShellProfile::default()
+        },
+        ShellProfile {
+            id: "wsl-ubuntu".into(),
+            name: "WSL · Ubuntu".into(),
+            shell_kind: ShellKind::Wsl,
+            program: "wsl.exe".into(),
+            args: vec!["-d".into(), "Ubuntu".into()],
+            wsl_distro: Some("Ubuntu".into()),
+            ..ShellProfile::default()
+        },
+        ShellProfile {
+            id: "git-bash".into(),
+            name: "Git Bash".into(),
+            shell_kind: ShellKind::GitBash,
+            program: "bash.exe".into(),
+            ..ShellProfile::default()
+        },
+        ShellProfile {
+            id: "cmd".into(),
+            name: "命令提示符".into(),
+            shell_kind: ShellKind::Cmd,
+            program: "cmd.exe".into(),
+            shell_integration: false,
+            ..ShellProfile::default()
+        },
+    ]
+}
+
+fn demo_snippets() -> Vec<SnippetEntry> {
+    let mut s1 = SnippetEntry::new("检查工作区", "cargo check --workspace");
+    s1.tags = vec!["rust".into()];
+    let mut s2 = SnippetEntry::new("运行全部测试", "cargo test --workspace");
+    s2.tags = vec!["rust".into(), "test".into()];
+    let mut s3 = SnippetEntry::new("查看端口占用", "netstat -ano | findstr :8080");
+    s3.tags = vec!["网络".into()];
+    let mut s4 = SnippetEntry::new("最近提交日志", "git log --oneline -n 10");
+    s4.tags = vec!["git".into()];
+    vec![s1, s2, s3, s4]
+}
+
+fn demo_history() -> Vec<HistoryEntry> {
+    let now = chrono::Utc::now();
+    vec![
+        HistoryEntry {
+            id: Uuid::new_v4(),
+            command: "cargo test --workspace".into(),
+            cwd: Some("E:\\LovelyShell".into()),
+            shell: "PowerShell 7".into(),
+            exit_code: Some(0),
+            duration_ms: Some(1_420),
+            timestamp: now,
+            run_count: 5,
+        },
+        HistoryEntry {
+            id: Uuid::new_v4(),
+            command: "cargo clippy --all-targets".into(),
+            cwd: Some("E:\\LovelyShell".into()),
+            shell: "PowerShell 7".into(),
+            exit_code: Some(1),
+            duration_ms: Some(1_840),
+            timestamp: now,
+            run_count: 2,
+        },
+        HistoryEntry {
+            id: Uuid::new_v4(),
+            command: "git status -sb".into(),
+            cwd: Some("E:\\LovelyShell".into()),
+            shell: "PowerShell 7".into(),
+            exit_code: Some(0),
+            duration_ms: Some(38),
+            timestamp: now,
+            run_count: 14,
+        },
+        HistoryEntry {
+            id: Uuid::new_v4(),
+            command: "docker compose ps".into(),
+            cwd: Some("/home/dev/lovelyshell".into()),
+            shell: "WSL · Ubuntu".into(),
+            exit_code: Some(0),
+            duration_ms: Some(210),
+            timestamp: now,
+            run_count: 3,
+        },
+    ]
+}
+
+fn demo_ssh_hosts() -> Vec<SshHostEntry> {
+    vec![
+        SshHostEntry {
+            id: "prod-api".into(),
+            alias: "prod-api".into(),
+            host_name: "10.0.12.8".into(),
+            user: Some("deploy".into()),
+            port: 22,
+            favorite: true,
+            from_ssh_config: true,
+            ..SshHostEntry::default()
+        },
+        SshHostEntry {
+            id: "staging-db".into(),
+            alias: "staging-db".into(),
+            host_name: "10.0.12.24".into(),
+            user: Some("ops".into()),
+            port: 2222,
+            favorite: false,
+            from_ssh_config: false,
+            ..SshHostEntry::default()
+        },
+        SshHostEntry {
+            id: "dev-box".into(),
+            alias: "dev-box".into(),
+            host_name: "192.168.1.50".into(),
+            user: Some("dev".into()),
+            port: 22,
+            favorite: false,
+            from_ssh_config: true,
+            ..SshHostEntry::default()
+        },
+    ]
+}
+
+fn demo_ai_messages() -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::user("如何查看占用 8080 端口的进程并结束它？"),
+        ChatMessage::assistant(
+            "使用以下 PowerShell 命令定位并终止占用 8080 端口的进程：\n```powershell\nGet-NetTCPConnection -LocalPort 8080 | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force }\n```\n如需先确认进程名，可运行 `Get-Process -Id <PID>`。",
+        ),
+    ]
+}

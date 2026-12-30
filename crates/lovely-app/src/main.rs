@@ -1,11 +1,113 @@
-//! LovelyShell application entry point.
+//! LovelyShell Windows native terminal entry point.
 
-fn main() {
-    let _ = (
-        lovely_config::CRATE_NAME,
-        lovely_term::CRATE_NAME,
-        lovely_ai::CRATE_NAME,
-        lovely_win::CRATE_NAME,
-        lovely_ui::CRATE_NAME,
-    );
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs::OpenOptions;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use cpui::{Locale, MotionEffect, Options};
+use lovely_config::{AppPaths, ConfigManager};
+use lovely_ui::app::LovelyApp;
+use lovely_ui::{UiTokens, build_font_set};
+use lovely_win::{
+    DEFAULT_APP_ID, SingleInstanceGuard, SingleInstanceOutcome, discover_shells,
+    generate_tray_icon_bitmap, parse_ssh_config,
+};
+use tracing_subscriber::EnvFilter;
+
+fn init_logging(paths: &AppPaths) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(
+            "warn,lovelyshell=info,lovely_config=info,lovely_term=info,lovely_ai=info,lovely_win=info,lovely_ui=info",
+        )
+    });
+
+    let _ = paths.ensure_dirs();
+    let log_path = paths.logs_dir().join("lovelyshell.log");
+    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(file)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
+}
+
+fn parse_cli_initial_cwd() -> Option<String> {
+    std::env::args().skip(1).find_map(|arg| {
+        let p = Path::new(&arg);
+        if p.is_dir() {
+            Some(arg)
+        } else {
+            None
+        }
+    })
+}
+
+fn main() -> Result<()> {
+    let paths = AppPaths::resolve();
+    init_logging(&paths);
+
+    // Enforce single running instance; secondary launches hand CLI args/CWD to primary and exit.
+    let single_instance = match SingleInstanceGuard::acquire_default() {
+        Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
+        Ok(SingleInstanceOutcome::ForwardedToExisting) => return Ok(()),
+        Err(err) => {
+            tracing::warn!(error = %err, "single-instance guard unavailable; continuing standalone");
+            None
+        }
+    };
+
+    let mut config_mgr =
+        ConfigManager::load_or_init(paths).context("初始化 LovelyShell 配置失败")?;
+
+    // Discover installed Windows shells (pwsh, PS5, CMD, WSL2, Git Bash, NuShell) and merge.
+    let discovered_shells = discover_shells();
+    let prev_count = config_mgr.config().profiles.len();
+    let prev_default = config_mgr.config().default_profile_id.clone();
+    config_mgr
+        .config_mut()
+        .merge_discovered_profiles(discovered_shells);
+    if config_mgr.config().profiles.len() != prev_count
+        || config_mgr.config().default_profile_id != prev_default
+    {
+        let _ = config_mgr.save();
+    }
+
+    let discovered_ssh = parse_ssh_config();
+    let initial_cwd = parse_cli_initial_cwd();
+
+    let cfg = config_mgr.config().clone();
+    let tokens = UiTokens::from_config(&cfg);
+
+    let win_w = cfg.window.width.clamp(760.0, 3840.0);
+    let win_h = cfg.window.height.clamp(480.0, 2160.0);
+
+    let mut options = Options::new("LovelyShell")
+        .app_id(DEFAULT_APP_ID)
+        .size(win_w, win_h)
+        .min_size(760, 480)
+        .centered()
+        .decorations(false)
+        .transparent(false)
+        .maximized(cfg.window.maximized)
+        .visible(!cfg.window.start_minimized)
+        .locale(Locale::zh_cn())
+        .theme(
+            tokens
+                .to_cpui_theme()
+                .with_motion_effect(MotionEffect::Feedback, false),
+        )
+        .fonts(build_font_set());
+
+    if let Some(icon) = generate_tray_icon_bitmap(64) {
+        options = options.icon(icon);
+    }
+
+    let app = LovelyApp::new_live(config_mgr, discovered_ssh, single_instance, initial_cwd);
+    cpui::run(options, app).context("LovelyShell 主循环异常退出")?;
+    Ok(())
 }

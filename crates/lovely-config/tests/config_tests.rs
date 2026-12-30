@@ -49,10 +49,23 @@ fn default_config_toml_roundtrip_and_partial_defaults() {
     assert_eq!(cfg.appearance.theme_id, "mist-dusk");
     assert_eq!(cfg.appearance.font_family, "Cascadia Mono");
     assert_eq!(cfg.appearance.cjk_font_family, "Microsoft YaHei UI");
+    assert_eq!(cfg.appearance.ui_font_family, "Microsoft YaHei UI");
     assert!((cfg.appearance.font_size - 13.5).abs() < f32::EPSILON);
     assert!((cfg.appearance.line_height - 1.28).abs() < f32::EPSILON);
     assert_eq!(cfg.appearance.backdrop, BackdropMode::Mica);
     assert!((cfg.appearance.window_opacity - 0.94).abs() < f32::EPSILON);
+    assert_eq!(cfg.appearance.wallpaper.path, None);
+    assert_eq!(cfg.appearance.wallpaper.scope, WallpaperScope::Window);
+    assert_eq!(cfg.appearance.wallpaper.fit, WallpaperFit::Cover);
+    assert!((cfg.appearance.wallpaper.opacity - 0.34).abs() < f32::EPSILON);
+    assert!((cfg.appearance.wallpaper.blur - 0.0).abs() < f32::EPSILON);
+    assert!(!cfg.appearance.wallpaper.is_active());
+    assert_eq!(WallpaperScope::Window.label(), "整窗");
+    assert_eq!(WallpaperScope::Terminal.label(), "仅终端");
+    assert_eq!(WallpaperFit::Cover.label(), "填充");
+    assert_eq!(WallpaperFit::Contain.label(), "适应");
+    assert_eq!(WallpaperFit::Stretch.label(), "拉伸");
+    assert_eq!(WallpaperFit::Tile.label(), "平铺");
 
     // Every built-in log highlight pattern must compile cleanly.
     assert!(cfg.log_highlights.len() >= 7);
@@ -74,8 +87,16 @@ fn default_config_toml_roundtrip_and_partial_defaults() {
     let partial = r#"
 [appearance]
 theme_id = "tokyo-night"
+ui_font_family = "Sarasa UI SC"
 window_opacity = 0.25
 font_size = nan
+
+[appearance.wallpaper]
+path = "   "
+scope = "terminal"
+fit = "tile"
+opacity = nan
+blur = 99.0
 
 [ai]
 provider = "ollama"
@@ -84,6 +105,10 @@ model = "qwen2.5-coder:7b"
     let mut parsed: AppConfig = toml::from_str(partial).expect("parse partial config");
     assert_eq!(parsed.appearance.theme_id, "tokyo-night");
     assert_eq!(parsed.appearance.font_family, "Cascadia Mono");
+    assert_eq!(parsed.appearance.ui_font_family, "Sarasa UI SC");
+    assert_eq!(parsed.appearance.wallpaper.scope, WallpaperScope::Terminal);
+    assert_eq!(parsed.appearance.wallpaper.fit, WallpaperFit::Tile);
+    assert!(!parsed.appearance.wallpaper.is_active());
     assert_eq!(parsed.ai.provider, AiProvider::Ollama);
     assert_eq!(parsed.ai.model, "qwen2.5-coder:7b");
     assert_eq!(parsed.ai.effective_base_url(), "http://127.0.0.1:11434");
@@ -106,10 +131,21 @@ model = "qwen2.5-coder:7b"
     assert!(!http_rule.is_match("src/main.rs:420:10"));
     assert!(!http_rule.is_match("elapsed 500 ms on port 443 (512 KB)"));
 
-    // Sanitize should clamp out-of-range opacity and recover NaN floats to defaults.
+    // Sanitize should clamp out-of-range opacity, recover NaN floats, and normalize blank wallpaper path.
     parsed.sanitize();
     assert!((parsed.appearance.window_opacity - 0.70).abs() < f32::EPSILON);
     assert!((parsed.appearance.font_size - 13.5).abs() < f32::EPSILON);
+    assert_eq!(parsed.appearance.wallpaper.path, None);
+    assert!((parsed.appearance.wallpaper.opacity - 0.34).abs() < f32::EPSILON);
+    assert!((parsed.appearance.wallpaper.blur - 24.0).abs() < f32::EPSILON);
+
+    parsed.appearance.wallpaper.path = Some("  C:\\Wallpapers\\mist.png  ".into());
+    parsed.sanitize();
+    assert_eq!(
+        parsed.appearance.wallpaper.path.as_deref(),
+        Some("C:\\Wallpapers\\mist.png")
+    );
+    assert!(parsed.appearance.wallpaper.is_active());
 
     // Profile merge & default selection priority (pwsh > powershell5 > cmd).
     cfg.merge_discovered_profiles(vec![
@@ -261,8 +297,14 @@ fn config_manager_atomic_save_and_hot_reload_watcher() {
     .expect("update_and_save");
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
 
-    // Wait past the self-write suppression window, then simulate an external editor save.
+    // Wait past the timestamp suppression window, re-write identical saved bytes (simulating a
+    // late NTFS notification), and confirm content-based suppression drops the spurious echo.
     std::thread::sleep(Duration::from_millis(520));
+    let same_content = std::fs::read_to_string(paths.config_file()).expect("read saved config");
+    write_atomic(&paths.config_file(), same_content.as_bytes()).expect("rewrite identical");
+    assert!(rx.recv_timeout(Duration::from_millis(350)).is_err());
+
+    // Writing genuinely different TOML externally must reload immediately.
     let external_toml = r#"
 [appearance]
 theme_id = "rose-pine"

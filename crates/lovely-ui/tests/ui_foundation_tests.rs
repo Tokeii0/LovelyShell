@@ -1,9 +1,13 @@
-use cpui::{App, FontKind, Key, Ui};
+use cpui::{App, Bitmap, ClipboardImage, FontKind, Key, Ui};
 use cpui_test::{Harness, Role, Setup};
-use lovely_config::{AppConfig, KeyAction, ShellKind, ShellProfile, builtin_themes, resolve_theme};
+use lovely_config::{
+    AppConfig, ColorRgb, KeyAction, ShellKind, ShellProfile, WallpaperFit, WallpaperScope,
+    builtin_themes, resolve_theme,
+};
 use lovely_ui::command_palette::*;
 use lovely_ui::settings_view::*;
 use lovely_ui::theme_bridge::*;
+use lovely_ui::wallpaper::*;
 
 #[test]
 fn theme_bridge_tokens_and_font_stacks() {
@@ -18,16 +22,15 @@ fn theme_bridge_tokens_and_font_stacks() {
     assert!(!frost_tokens.to_cpui_theme().is_dark());
 
     let fonts = build_font_set();
-    assert_eq!(fonts.stacks.len(), BUILTIN_MONO_FAMILIES.len());
+    assert!(!fonts.ui.is_empty());
+    assert!(!fonts.mono.is_empty());
     assert_eq!(fonts.cjk_language.as_deref(), Some("zh-CN"));
-    assert_eq!(mono_font_kind_for("Cascadia Mono"), FontKind::Custom(0));
-    assert_eq!(mono_font_kind_for("cascadia code"), FontKind::Custom(1));
-    assert_eq!(mono_font_kind_for("JetBrains Mono"), FontKind::Custom(2));
-    assert_eq!(mono_font_kind_for("Consolas"), FontKind::Custom(3));
+    assert_eq!(mono_font_kind_for("Cascadia Mono"), FontKind::Mono);
+    assert_eq!(mono_font_kind_for("Consolas"), FontKind::Mono);
     assert_eq!(mono_font_kind_for("UnknownFont"), FontKind::Mono);
 
     let f = mono_font_for("Consolas", 14.0);
-    assert_eq!(f.kind, FontKind::Custom(3));
+    assert_eq!(f.kind, FontKind::Mono);
     assert!((f.size - 14.0).abs() < f32::EPSILON);
 }
 
@@ -261,4 +264,405 @@ fn cpui_test_settings_modal_all_tabs_and_footer_actions() {
     assert!(h.app.state.open);
     h.click_at((8.0, 8.0)); // top-left scrim outside modal card
     assert!(!h.app.state.open);
+}
+
+#[test]
+fn cpui_test_theme_swatch_preview_canvas_click_switches_theme() {
+    let cfg = AppConfig::default();
+    assert_eq!(cfg.appearance.theme_id, "mist-dusk");
+    let tokens = UiTokens::from_config(&cfg);
+    let mut state = SettingsState::new(&cfg);
+    state.open_with(&cfg);
+
+    let app = SettingsHarnessApp {
+        state,
+        tokens,
+        actions: Vec::new(),
+    };
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1120, 760)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+    h.frame();
+
+    // Locate "薄雾晨霜" label at the bottom of its theme card, then click 24px ABOVE it,
+    // which lands squarely in the center of the 36px preview `ui.canvas`!
+    let frost_label = h.get(Role::Label, "薄雾晨霜");
+    let preview_center = (frost_label.center().0, frost_label.rect().y - 22.0);
+    h.click_at(preview_center);
+
+    assert_eq!(h.app.state.draft.appearance.theme_id, "mist-frost");
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.appearance.theme_id == "mist-frost"
+    ));
+    assert!(!h.app.tokens.is_dark);
+
+    // Now click the 36px preview canvas of "Tokyo Night" to switch back to a dark theme.
+    let tokyo_label = h.get(Role::Label, "Tokyo Night");
+    let tokyo_preview = (tokyo_label.center().0, tokyo_label.rect().y - 22.0);
+    h.click_at(tokyo_preview);
+
+    assert_eq!(h.app.state.draft.appearance.theme_id, "tokyo-night");
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.appearance.theme_id == "tokyo-night"
+    ));
+    assert!(h.app.tokens.is_dark);
+}
+
+#[test]
+fn cpui_test_settings_three_slot_font_picker() {
+    let cfg = AppConfig::default();
+    let tokens = UiTokens::from_config(&cfg);
+    let mut state = SettingsState::new(&cfg);
+    state.open_with(&cfg);
+    state.set_system_fonts(vec![
+        SystemFontEntry {
+            name: "Cascadia Mono".into(),
+            aliases: vec![],
+            monospaced: true,
+        },
+        SystemFontEntry {
+            name: "Sarasa Mono SC".into(),
+            aliases: vec!["更纱黑体等宽".into()],
+            monospaced: true,
+        },
+        SystemFontEntry {
+            name: "Microsoft YaHei UI".into(),
+            aliases: vec!["微软雅黑 UI".into()],
+            monospaced: false,
+        },
+        SystemFontEntry {
+            name: "SimSun".into(),
+            aliases: vec!["宋体".into()],
+            monospaced: false,
+        },
+    ]);
+
+    let app = SettingsHarnessApp {
+        state,
+        tokens,
+        actions: Vec::new(),
+    };
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1120, 760)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+    h.frame();
+
+    // Scroll right settings pane down to bring the 字体 section into the visible viewport.
+    h.scroll_at((680.0, 380.0), 0.0, 520.0);
+    h.frame();
+
+    // 1. Terminal font slot: defaults to mono_only = true, pick "Sarasa Mono SC" via Chinese alias search.
+    h.click(Role::Button, "终端字体");
+    assert_eq!(h.app.state.active_font_picker, Some(FontSlot::Terminal));
+    assert!(h.app.state.mono_only);
+
+    h.scroll_at((680.0, 380.0), 0.0, 240.0);
+    h.app.state.font_search = "更纱".into();
+    h.frame();
+    let sarasa = h.get(Role::Label, "Sarasa Mono SC");
+    h.click_at(sarasa.center());
+    assert_eq!(h.app.state.draft.appearance.font_family, "Sarasa Mono SC");
+    assert!(h.app.state.active_font_picker.is_none());
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.appearance.font_family == "Sarasa Mono SC"
+    ));
+
+    // 2. Toggle 仅等宽 off on Terminal slot to pick an arbitrary non-mono font ("SimSun" via "宋体").
+    h.click(Role::Button, "终端字体");
+    assert!(h.app.state.mono_only);
+    h.scroll_at((680.0, 380.0), 0.0, 240.0);
+    let mono_chip = h.get(Role::Label, "仅等宽");
+    h.click_at(mono_chip.center());
+    assert!(!h.app.state.mono_only);
+    h.app.state.font_search = "宋体".into();
+    h.frame();
+    let simsun = h.get(Role::Label, "SimSun");
+    h.click_at(simsun.center());
+    assert_eq!(h.app.state.draft.appearance.font_family, "SimSun");
+
+    // 3. CJK fallback slot defaults to mono_only = false; Escape closes only the picker AND keeps modal rendered!
+    h.click(Role::Button, "中文回退");
+    assert_eq!(h.app.state.active_font_picker, Some(FontSlot::Cjk));
+    assert!(!h.app.state.mono_only);
+    h.key(Key::Escape);
+    assert!(h.app.state.active_font_picker.is_none());
+    assert!(h.app.state.open);
+    assert!(
+        h.find(Role::Label, "设置").is_some(),
+        "Settings modal must remain visibly rendered on the same frame Escape closes the font picker"
+    );
+
+    // 4. UI font slot: pick "SimSun".
+    h.scroll_at((680.0, 380.0), 0.0, 240.0);
+    h.click(Role::Button, "界面字体");
+    assert_eq!(h.app.state.active_font_picker, Some(FontSlot::Ui));
+    h.scroll_at((680.0, 380.0), 0.0, 240.0);
+    let ui_simsun = h.get(Role::Label, "SimSun");
+    h.click_at(ui_simsun.center());
+    assert_eq!(h.app.state.draft.appearance.ui_font_family, "SimSun");
+
+    // 5. Switching SettingsTab clears any open sub-editor so Escape closes Settings cleanly.
+    h.click(Role::Button, "界面字体");
+    assert_eq!(h.app.state.active_font_picker, Some(FontSlot::Ui));
+    let terminal_tab = h.get(Role::Label, "终端");
+    h.click_at(terminal_tab.center());
+    assert_eq!(h.app.state.active_tab, SettingsTab::Terminal);
+    assert!(h.app.state.active_font_picker.is_none());
+    h.key(Key::Escape);
+    assert!(!h.app.state.open);
+}
+
+struct SettingsWallpaperHarnessApp {
+    state: SettingsState,
+    cache: WallpaperCache,
+    tokens: UiTokens,
+    actions: Vec<SettingsAction>,
+}
+
+impl App for SettingsWallpaperHarnessApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_theme(self.tokens.to_cpui_theme());
+        ui.column()
+            .fill()
+            .bg(self.tokens.surface_bg)
+            .children(|ui| {
+                ui.text("主界面");
+            });
+        let ctx = SettingsViewContext {
+            wallpaper_thumb: self.cache.thumbnail(),
+            wallpaper_error: self.cache.error(),
+        };
+        if let Some(act) = render_settings_modal_with_context(ui, &mut self.state, &self.tokens, ctx)
+        {
+            if let SettingsAction::Save(ref cfg) = act {
+                self.tokens = UiTokens::from_config(cfg);
+            }
+            self.actions.push(act);
+        }
+    }
+}
+
+fn make_quadrant_wallpaper(w: u32, h: u32) -> WallpaperImage {
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            let (r, g, b) = match (x < w / 2, y < h / 2) {
+                (true, true) => (220, 60, 60),
+                (false, true) => (60, 200, 90),
+                (true, false) => (60, 120, 230),
+                (false, false) => (235, 195, 65),
+            };
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    WallpaperImage::from_rgba(w, h, rgba).expect("valid quadrant RGBA")
+}
+
+#[test]
+fn wallpaper_cache_decode_fit_modes_and_blur() {
+    // 1. Real PNG roundtrip via CPUI PNG encoder + magic-byte sniffing.
+    let img = make_quadrant_wallpaper(32, 16);
+    let bmp = Bitmap::from_rgba(img.width, img.height, img.rgba.clone()).unwrap();
+    let png_bytes = ClipboardImage::from_bitmap(&bmp).unwrap().into_png();
+    let decoded_png = WallpaperImage::load_from_bytes(&png_bytes, None).expect("decode PNG");
+    assert_eq!((decoded_png.width, decoded_png.height), (32, 16));
+
+    // 2. Real lossless 1×1 WebP decode via magic-byte sniffing.
+    const WEBP_1X1: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x1c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x07, 0x10, 0xfd, 0x8f, 0xfe,
+        0x07, 0x22, 0xa2, 0xff, 0x01, 0x00,
+    ];
+    let decoded_webp = WallpaperImage::load_from_bytes(WEBP_1X1, None).expect("decode WebP");
+    assert_eq!((decoded_webp.width, decoded_webp.height), (1, 1));
+
+    // 3. Invalid bytes and missing paths report concise Chinese errors.
+    assert!(WallpaperImage::load_from_bytes(b"garbage", None).is_err());
+    let mut cache = WallpaperCache::new();
+    cache.ensure_loaded(Some("Z:\\nonexistent_lovelyshell_wp_12345.png"));
+    assert!(!cache.has_image());
+    assert!(cache.error().is_some());
+
+    // 4. Direct injection builds 120×68 thumbnail and renders all 4 WallpaperFit modes + blur.
+    cache.set_image_direct("demo.png", decoded_png);
+    assert!(cache.has_image());
+    assert_eq!(
+        cache.thumbnail().map(Bitmap::size),
+        Some((WALLPAPER_THUMB_W, WALLPAPER_THUMB_H))
+    );
+    assert_eq!(cache.file_name(), Some("demo.png"));
+
+    let base_bg = ColorRgb::new(15, 20, 30);
+
+    // Cover: cache hit returns identical revision.
+    let rev1 = cache
+        .render_for_viewport(128, 128, WallpaperFit::Cover, 0.0, base_bg)
+        .unwrap()
+        .revision;
+    let rev1_cached = cache
+        .render_for_viewport(128, 128, WallpaperFit::Cover, 0.0, base_bg)
+        .unwrap()
+        .revision;
+    assert_eq!(rev1, rev1_cached);
+
+    // Contain: 32×16 (2:1) into 128×128 leaves top/bottom letterbox filled with base_bg.
+    let contain = cache
+        .render_for_viewport(128, 128, WallpaperFit::Contain, 0.0, base_bg)
+        .unwrap();
+    assert_eq!(contain.rgba[0], base_bg.r);
+    assert_eq!(contain.rgba[1], base_bg.g);
+    assert_eq!(contain.rgba[2], base_bg.b);
+    assert_eq!(contain.rgba[3], 255);
+    assert_ne!(contain.revision, rev1);
+
+    // Stretch & Tile produce full opaque RGBA surfaces.
+    let stretch = cache
+        .render_for_viewport(128, 128, WallpaperFit::Stretch, 0.0, base_bg)
+        .unwrap();
+    assert_eq!(stretch.rgba.len(), 128 * 128 * 4);
+    let tile = cache
+        .render_for_viewport(96, 64, WallpaperFit::Tile, 0.0, base_bg)
+        .unwrap();
+    assert_eq!(tile.rgba.len(), 96 * 64 * 4);
+    // Tile repeats at x=32 matching x=0.
+    assert_eq!(tile.rgba[0..4], tile.rgba[32 * 4..32 * 4 + 4]);
+
+    // Blur smooths the center boundary between left-red and right-green quadrants.
+    let sharp = cache
+        .render_for_viewport(128, 128, WallpaperFit::Stretch, 0.0, base_bg)
+        .unwrap()
+        .rgba
+        .clone();
+    let blurred = cache
+        .render_for_viewport(128, 128, WallpaperFit::Stretch, 10.0, base_bg)
+        .unwrap()
+        .rgba
+        .clone();
+    assert_ne!(sharp, blurred);
+    // Check seam pixel near (63, 16) got green blended in from the right quadrant.
+    let seam_idx = (16 * 128 + 63) * 4;
+    assert!(blurred[seam_idx + 1] > sharp[seam_idx + 1]);
+
+    // Clear resets everything cleanly.
+    cache.ensure_loaded(None);
+    assert!(!cache.has_image());
+    assert!(cache.thumbnail().is_none());
+}
+
+#[test]
+fn cpui_test_settings_wallpaper_controls() {
+    let mut cfg = AppConfig::default();
+    cfg.appearance.wallpaper.path = Some(r"C:\Wallpapers\mist.png".into());
+    let tokens = UiTokens::from_config(&cfg);
+    let mut state = SettingsState::new(&cfg);
+    state.open_with(&cfg);
+
+    let mut cache = WallpaperCache::new();
+    cache.set_image_direct("mist.png", make_quadrant_wallpaper(64, 36));
+
+    let app = SettingsWallpaperHarnessApp {
+        state,
+        cache,
+        tokens,
+        actions: Vec::new(),
+    };
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1120, 760)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+    h.frame();
+    assert!(!h.snapshot().pixels.is_empty());
+
+    // Scroll right settings pane down so the 壁纸 section is fully inside the scroll viewport.
+    h.scroll_at((680.0, 380.0), 0.0, 360.0);
+    h.frame();
+
+    // Switch scope 整窗 -> 仅终端
+    let term_scope = h.get(Role::Label, "仅终端");
+    h.click_at(term_scope.center());
+    assert_eq!(
+        h.app.state.draft.appearance.wallpaper.scope,
+        WallpaperScope::Terminal
+    );
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved))
+            if saved.appearance.wallpaper.scope == WallpaperScope::Terminal
+    ));
+
+    // Switch fit 填充 -> 适应
+    let contain_fit = h.get(Role::Label, "适应");
+    h.click_at(contain_fit.center());
+    assert_eq!(
+        h.app.state.draft.appearance.wallpaper.fit,
+        WallpaperFit::Contain
+    );
+
+    // Click 清除 to remove wallpaper path cleanly
+    h.click(Role::Button, "清除");
+    assert!(h.app.state.draft.appearance.wallpaper.path.is_none());
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.appearance.wallpaper.path.is_none()
+    ));
+
+    // Verify paint_wallpaper_rect blits cleanly onto a CPUI Frame without panics.
+    struct PaintWallpaperApp {
+        rendered: RenderedWallpaper,
+    }
+    impl App for PaintWallpaperApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.custom_area(99, cpui::Sizing::FILL, cpui::Sizing::FILL)
+                .opaque()
+                .revision(self.rendered.revision);
+        }
+        fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: cpui::Rect) {
+            if tag == 99 {
+                paint_wallpaper_rect(
+                    frame,
+                    rect,
+                    &self.rendered,
+                    (0.0, 0.0),
+                    frame.scale(),
+                    cpui::Color::hex(0x14171E).alpha(0.45),
+                );
+            }
+        }
+    }
+    let mut paint_cache = WallpaperCache::new();
+    paint_cache.set_image_direct("grad.png", make_quadrant_wallpaper(64, 32));
+    let rendered = paint_cache
+        .render_for_viewport(160, 100, WallpaperFit::Cover, 4.0, ColorRgb::new(20, 23, 30))
+        .unwrap()
+        .clone();
+    let mut ph = Harness::with(
+        Setup::new().size(160, 100).motion(false),
+        PaintWallpaperApp { rendered },
+    );
+    ph.frame();
+    let pixels = &ph.snapshot().pixels;
+    assert!(!pixels.is_empty());
+    let first = pixels[0];
+    assert!(
+        pixels.iter().any(|&p| p != first),
+        "blitted quadrant wallpaper must produce non-uniform pixels"
+    );
 }

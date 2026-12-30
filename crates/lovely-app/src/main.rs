@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use cpui::{Locale, MotionEffect, Options};
 use lovely_config::{AppPaths, ConfigManager};
 use lovely_ui::app::LovelyApp;
-use lovely_ui::{UiTokens, build_font_set};
+use lovely_ui::{UiTokens, build_font_set_for};
 use lovely_win::{
     DEFAULT_APP_ID, SingleInstanceGuard, SingleInstanceOutcome, discover_shells,
     generate_tray_icon_bitmap, parse_ssh_config,
@@ -101,7 +101,7 @@ fn main() -> Result<()> {
                 .to_cpui_theme()
                 .with_motion_effect(MotionEffect::Feedback, false),
         )
-        .fonts(build_font_set());
+        .fonts(build_font_set_for(&cfg.appearance));
 
     if let Some(icon) = generate_tray_icon_bitmap(64) {
         options = options.icon(icon);

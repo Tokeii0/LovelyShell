@@ -1,17 +1,50 @@
 //! Live 2-column Settings modal (`Ctrl+,`) with two-way TOML hot-reload synchronization.
 
-use cpui::{IconName, Key, Rect, Sizing, Ui};
+use std::path::Path;
+
+use cpui::{Bitmap, FileDialog, IconName, Key, Rect, Sizing, Ui};
 use lovely_config::{
     AiProvider, AppConfig, BackdropMode, ColorRgba, CursorStyle, KeyAction, KeyChord,
-    KeybindingEntry, LogHighlightRule, ThemePalette, builtin_themes,
+    KeybindingEntry, LogHighlightRule, ThemePalette, WallpaperFit, WallpaperScope, builtin_themes,
 };
 use uuid::Uuid;
 
-use crate::theme_bridge::{BUILTIN_MONO_FAMILIES, UiTokens, rgb_to_cpui, rgba_to_cpui};
-use crate::widgets::{
-    choice_chips, empty_state, hairline_divider, keycap_badge, modal_backdrop, modal_card,
-    pill_button, section_title, setting_row, slider_row, status_dot, toggle_row, vertical_hairline,
+use crate::theme_bridge::{
+    SystemFontEntry, UiTokens, list_installed_fonts, refresh_installed_fonts, rgb_to_cpui,
+    rgba_to_cpui,
 };
+use crate::widgets::{
+    choice_chips, empty_state, hairline_divider, icon_button, keycap_badge, modal_backdrop,
+    modal_card, pill_button, section_title, setting_row, slider_row, status_dot, toggle_row,
+    vertical_hairline,
+};
+
+const WALLPAPER_DIALOG_KEY: &str = "lovelyshell-wallpaper";
+
+/// Which font family slot is currently being edited by the inline system font picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontSlot {
+    Terminal,
+    Cjk,
+    Ui,
+}
+
+impl FontSlot {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Terminal => "终端字体",
+            Self::Cjk => "中文回退",
+            Self::Ui => "界面字体",
+        }
+    }
+}
+
+/// Optional borrowed context supplied by the app shell for Settings previews (wallpaper thumb/error).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SettingsViewContext<'a> {
+    pub wallpaper_thumb: Option<&'a Bitmap>,
+    pub wallpaper_error: Option<&'a str>,
+}
 
 /// Category tabs in the left navigation rail of the Settings modal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -88,6 +121,12 @@ pub struct SettingsState {
     pub selected_profile_id: Option<String>,
     pub profile_args_buf: String,
     pub profile_cwd_buf: String,
+    pub system_fonts: Vec<SystemFontEntry>,
+    pub fonts_loading: bool,
+    pub active_font_picker: Option<FontSlot>,
+    pub font_search: String,
+    pub mono_only: bool,
+    just_opened_font_picker: bool,
 }
 
 impl SettingsState {
@@ -106,6 +145,12 @@ impl SettingsState {
             selected_profile_id: None,
             profile_args_buf: String::new(),
             profile_cwd_buf: String::new(),
+            system_fonts: Vec::new(),
+            fonts_loading: false,
+            active_font_picker: None,
+            font_search: String::new(),
+            mono_only: true,
+            just_opened_font_picker: false,
         };
         state.sync_selected_profile_buffers();
         state
@@ -114,6 +159,7 @@ impl SettingsState {
     /// Open the settings modal seeded with the latest active `AppConfig`.
     pub fn open_with(&mut self, config: &AppConfig) {
         self.sync_from_config(config);
+        self.ensure_fonts_loaded();
         self.open = true;
     }
 
@@ -125,6 +171,8 @@ impl SettingsState {
         self.editing_action = None;
         self.editing_keys_buf.clear();
         self.keybinding_error = None;
+        self.active_font_picker = None;
+        self.font_search.clear();
         self.sync_selected_profile_buffers();
     }
 
@@ -132,6 +180,48 @@ impl SettingsState {
         self.open = false;
         self.editing_action = None;
         self.keybinding_error = None;
+        self.active_font_picker = None;
+        self.font_search.clear();
+    }
+
+    /// Lazily populate `system_fonts` from the OS font catalog if not yet loaded.
+    pub fn ensure_fonts_loaded(&mut self) {
+        if self.system_fonts.is_empty() {
+            self.system_fonts = list_installed_fonts();
+        }
+        self.fonts_loading = false;
+    }
+
+    /// Force a fresh OS font rescan (invoked by the refresh button in the font picker).
+    pub fn refresh_fonts(&mut self) {
+        self.system_fonts = refresh_installed_fonts();
+        self.fonts_loading = false;
+    }
+
+    /// Replace the cached system font list directly (useful for deterministic tests).
+    pub fn set_system_fonts(&mut self, fonts: Vec<SystemFontEntry>) {
+        self.system_fonts = fonts;
+        self.fonts_loading = false;
+    }
+
+    /// Toggle the inline searchable font picker for `slot`.
+    pub fn toggle_font_picker(&mut self, slot: FontSlot) {
+        if self.active_font_picker == Some(slot) {
+            self.close_font_picker();
+            return;
+        }
+        self.ensure_fonts_loaded();
+        self.active_font_picker = Some(slot);
+        self.font_search.clear();
+        self.mono_only = matches!(slot, FontSlot::Terminal);
+        self.just_opened_font_picker = true;
+    }
+
+    /// Close the inline font picker panel.
+    pub fn close_font_picker(&mut self) {
+        self.active_font_picker = None;
+        self.font_search.clear();
+        self.just_opened_font_picker = false;
     }
 
     fn sync_selected_profile_buffers(&mut self) {
@@ -148,24 +238,70 @@ impl SettingsState {
     }
 }
 
-/// Render the 2-column Settings modal. Returns an optional [`SettingsAction`] when triggered.
+/// Filter and rank installed system fonts against `query` (matches English names & localized Chinese aliases).
+pub fn filter_system_fonts<'a>(
+    fonts: &'a [SystemFontEntry],
+    query: &str,
+    mono_only: bool,
+) -> Vec<&'a SystemFontEntry> {
+    let q = query.trim().to_lowercase();
+    let mut matched: Vec<(u8, &'a SystemFontEntry)> = fonts
+        .iter()
+        .filter(|entry| !mono_only || entry.monospaced)
+        .filter_map(|entry| {
+            if q.is_empty() {
+                return Some((2, entry));
+            }
+            let name_l = entry.name.to_lowercase();
+            if name_l == q || entry.aliases.iter().any(|a| a.to_lowercase() == q) {
+                return Some((0, entry));
+            }
+            if name_l.starts_with(&q)
+                || entry.aliases.iter().any(|a| a.to_lowercase().starts_with(&q))
+            {
+                return Some((1, entry));
+            }
+            if name_l.contains(&q) || entry.aliases.iter().any(|a| a.to_lowercase().contains(&q)) {
+                return Some((2, entry));
+            }
+            None
+        })
+        .collect();
+
+    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    matched.into_iter().map(|(_, e)| e).collect()
+}
+
+/// Render the 2-column Settings modal using default empty preview context.
 pub fn render_settings_modal(
     ui: &mut Ui<'_>,
     state: &mut SettingsState,
     tokens: &UiTokens,
+) -> Option<SettingsAction> {
+    render_settings_modal_with_context(ui, state, tokens, SettingsViewContext::default())
+}
+
+/// Render the 2-column Settings modal with optional wallpaper preview thumbnail/error context.
+pub fn render_settings_modal_with_context(
+    ui: &mut Ui<'_>,
+    state: &mut SettingsState,
+    tokens: &UiTokens,
+    ctx: SettingsViewContext<'_>,
 ) -> Option<SettingsAction> {
     if !state.open {
         return None;
     }
 
     if ui.take_key(Key::Escape) {
-        if state.editing_action.is_some() {
+        if state.active_font_picker.is_some() {
+            state.close_font_picker();
+        } else if state.editing_action.is_some() {
             state.editing_action = None;
             state.keybinding_error = None;
-            return None;
+        } else {
+            state.close();
+            return Some(SettingsAction::Close);
         }
-        state.close();
-        return Some(SettingsAction::Close);
     }
 
     let (win_w, win_h) = ui.window_size();
@@ -174,6 +310,15 @@ pub fn render_settings_modal(
 
     let mut action: Option<SettingsAction> = None;
     let mut dirty = false;
+
+    // Receive native file dialog result for wallpaper picking.
+    if let Some([path, ..]) = ui.file_dialog_result(WALLPAPER_DIALOG_KEY) {
+        let chosen = path.to_string_lossy().into_owned();
+        if !chosen.trim().is_empty() {
+            state.draft.appearance.wallpaper.path = Some(chosen);
+            dirty = true;
+        }
+    }
 
     let ((), clicked_outside) = modal_backdrop(ui, tokens, None, |ui| {
         modal_card(ui, modal_w, modal_h, tokens, |ui| {
@@ -229,8 +374,11 @@ pub fn render_settings_modal(
                                             .when(active, |t| t.font_medium());
                                     })
                             });
-                            if resp.clicked() {
+                            if resp.clicked() && state.active_tab != tab {
                                 state.active_tab = tab;
+                                state.close_font_picker();
+                                state.editing_action = None;
+                                state.keybinding_error = None;
                             }
                         }
                     });
@@ -246,7 +394,7 @@ pub fn render_settings_modal(
                     .gap(10)
                     .children(|ui| match state.active_tab {
                         SettingsTab::Appearance => {
-                            if render_appearance_tab(ui, &mut state.draft, tokens) {
+                            if render_appearance_tab(ui, state, ctx, tokens) {
                                 dirty = true;
                             }
                         }
@@ -336,17 +484,28 @@ pub fn render_settings_modal(
     action
 }
 
-fn render_appearance_tab(ui: &mut Ui<'_>, draft: &mut AppConfig, tokens: &UiTokens) -> bool {
+fn render_appearance_tab(
+    ui: &mut Ui<'_>,
+    state: &mut SettingsState,
+    ctx: SettingsViewContext<'_>,
+    tokens: &UiTokens,
+) -> bool {
     let mut changed = false;
 
     section_title(ui, "主题", tokens);
     let themes = builtin_themes();
     ui.grid_cols(3).w_fill().gap(8).children(|ui| {
         for theme in &themes {
-            let selected = draft.appearance.theme_id.eq_ignore_ascii_case(&theme.id);
-            let resp = ui.key(&theme.id, |ui| render_theme_swatch_card(ui, theme, selected, tokens));
+            let selected = state
+                .draft
+                .appearance
+                .theme_id
+                .eq_ignore_ascii_case(&theme.id);
+            let resp = ui.key(&theme.id, |ui| {
+                render_theme_swatch_card(ui, theme, selected, tokens)
+            });
             if resp.clicked() && !selected {
-                draft.appearance.theme_id = theme.id.clone();
+                state.draft.appearance.theme_id = theme.id.clone();
                 changed = true;
             }
         }
@@ -360,16 +519,24 @@ fn render_appearance_tab(ui: &mut Ui<'_>, draft: &mut AppConfig, tokens: &UiToke
         .map(|&m| (m, m.label()))
         .collect();
     if setting_row(ui, "背景材质", tokens, |ui| {
-        choice_chips(ui, &backdrop_opts, &mut draft.appearance.backdrop, tokens)
+        choice_chips(
+            ui,
+            &backdrop_opts,
+            &mut state.draft.appearance.backdrop,
+            tokens,
+        )
     }) {
         changed = true;
     }
 
-    let opacity_pct = format!("{}%", (draft.appearance.window_opacity * 100.0).round() as u32);
+    let opacity_pct = format!(
+        "{}%",
+        (state.draft.appearance.window_opacity * 100.0).round() as u32
+    );
     if slider_row(
         ui,
         "不透明度",
-        &mut draft.appearance.window_opacity,
+        &mut state.draft.appearance.window_opacity,
         0.70..=1.0,
         0.01,
         &opacity_pct,
@@ -378,11 +545,14 @@ fn render_appearance_tab(ui: &mut Ui<'_>, draft: &mut AppConfig, tokens: &UiToke
         changed = true;
     }
 
-    let dim_pct = format!("{}%", (draft.appearance.inactive_pane_dim * 100.0).round() as u32);
+    let dim_pct = format!(
+        "{}%",
+        (state.draft.appearance.inactive_pane_dim * 100.0).round() as u32
+    );
     if slider_row(
         ui,
         "非活动窗格变暗",
-        &mut draft.appearance.inactive_pane_dim,
+        &mut state.draft.appearance.inactive_pane_dim,
         0.0..=0.40,
         0.02,
         &dim_pct,
@@ -392,33 +562,25 @@ fn render_appearance_tab(ui: &mut Ui<'_>, draft: &mut AppConfig, tokens: &UiToke
     }
 
     hairline_divider(ui, tokens);
-    section_title(ui, "字体", tokens);
-
-    let selected_font_idx = BUILTIN_MONO_FAMILIES
-        .iter()
-        .position(|&f| f.eq_ignore_ascii_case(&draft.appearance.font_family));
-    if setting_row(ui, "等宽字体", tokens, |ui| {
-        let mut picked = false;
-        ui.flow().gap(6).children(|ui| {
-            for (idx, &family) in BUILTIN_MONO_FAMILIES.iter().enumerate() {
-                let active = selected_font_idx == Some(idx);
-                let resp = ui.key(idx, |ui| pill_button(ui, family, None, active, tokens));
-                if resp.clicked() && !active {
-                    draft.appearance.font_family = family.to_string();
-                    picked = true;
-                }
-            }
-        });
-        picked
-    }) {
+    section_title(ui, "壁纸", tokens);
+    if render_wallpaper_section(ui, &mut state.draft, ctx, tokens) {
         changed = true;
     }
 
-    let font_size_txt = format!("{:.1}", draft.appearance.font_size);
+    hairline_divider(ui, tokens);
+    section_title(ui, "字体", tokens);
+
+    for slot in [FontSlot::Terminal, FontSlot::Cjk, FontSlot::Ui] {
+        if render_font_slot_row(ui, state, slot, tokens) {
+            changed = true;
+        }
+    }
+
+    let font_size_txt = format!("{:.1}", state.draft.appearance.font_size);
     if slider_row(
         ui,
         "字号",
-        &mut draft.appearance.font_size,
+        &mut state.draft.appearance.font_size,
         10.0..=24.0,
         0.5,
         &font_size_txt,
@@ -427,11 +589,11 @@ fn render_appearance_tab(ui: &mut Ui<'_>, draft: &mut AppConfig, tokens: &UiToke
         changed = true;
     }
 
-    let lh_txt = format!("{:.2}", draft.appearance.line_height);
+    let lh_txt = format!("{:.2}", state.draft.appearance.line_height);
     if slider_row(
         ui,
         "行高",
-        &mut draft.appearance.line_height,
+        &mut state.draft.appearance.line_height,
         1.0..=1.8,
         0.02,
         &lh_txt,
@@ -439,6 +601,353 @@ fn render_appearance_tab(ui: &mut Ui<'_>, draft: &mut AppConfig, tokens: &UiToke
     ) {
         changed = true;
     }
+
+    changed
+}
+
+fn open_wallpaper_dialog(ui: &mut Ui<'_>) {
+    ui.show_file_dialog(
+        WALLPAPER_DIALOG_KEY,
+        FileDialog::open_file()
+            .title("选择壁纸")
+            .filter("图片", &["png", "jpg", "jpeg", "webp"]),
+    );
+}
+
+fn render_wallpaper_section(
+    ui: &mut Ui<'_>,
+    draft: &mut AppConfig,
+    ctx: SettingsViewContext<'_>,
+    tokens: &UiTokens,
+) -> bool {
+    let mut changed = false;
+    let wp = &mut draft.appearance.wallpaper;
+    let active_path = wp
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(path_str) = active_path {
+        let file_name = Path::new(&path_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path_str)
+            .to_string();
+
+        let mut clear_now = false;
+
+        ui.row()
+            .w_fill()
+            .p(8)
+            .gap(12)
+            .items_center()
+            .rounded(tokens.radius_md)
+            .bg(tokens.panel_bg)
+            .border(1, tokens.border)
+            .children(|ui| {
+                // Rounded 120×68 thumbnail preview
+                ui.row()
+                    .w(120)
+                    .h(68)
+                    .items_center()
+                    .justify_center()
+                    .rounded(tokens.radius_md)
+                    .bg(tokens.surface_bg)
+                    .border(1, tokens.border)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        if let Some(thumb) = ctx.wallpaper_thumb {
+                            ui.image(thumb).size(120, 68);
+                        } else {
+                            ui.icon(IconName::Palette)
+                                .size(20)
+                                .text_color(tokens.fg_muted);
+                        }
+                    });
+
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text(&file_name)
+                            .text_size(12.5)
+                            .font_medium()
+                            .text_color(tokens.fg_primary)
+                            .truncate();
+                        if let Some(err) = ctx.wallpaper_error
+                            && !err.trim().is_empty()
+                        {
+                            ui.row()
+                                .px(6)
+                                .py(1)
+                                .rounded(tokens.radius_sm)
+                                .bg(tokens.error.alpha(0.14))
+                                .children(|ui| {
+                                    ui.text(err).text_size(11).text_color(tokens.error);
+                                });
+                        }
+                    });
+
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if ui
+                            .button("更换")
+                            .icon(IconName::FolderOpen)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            open_wallpaper_dialog(ui);
+                        }
+                        if ui
+                            .button("清除")
+                            .icon(IconName::Trash)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
+                            clear_now = true;
+                        }
+                    });
+                });
+            });
+
+        if clear_now {
+            wp.path = None;
+            return true;
+        }
+
+        let scope_opts: Vec<(WallpaperScope, &str)> = WallpaperScope::ALL
+            .iter()
+            .map(|&s| (s, s.label()))
+            .collect();
+        if setting_row(ui, "显示范围", tokens, |ui| {
+            choice_chips(ui, &scope_opts, &mut wp.scope, tokens)
+        }) {
+            changed = true;
+        }
+
+        let fit_opts: Vec<(WallpaperFit, &str)> = WallpaperFit::ALL
+            .iter()
+            .map(|&f| (f, f.label()))
+            .collect();
+        if setting_row(ui, "填充方式", tokens, |ui| {
+            choice_chips(ui, &fit_opts, &mut wp.fit, tokens)
+        }) {
+            changed = true;
+        }
+
+        let wp_opacity_txt = format!("{}%", (wp.opacity * 100.0).round() as u32);
+        if slider_row(
+            ui,
+            "可见度",
+            &mut wp.opacity,
+            0.05..=1.0,
+            0.01,
+            &wp_opacity_txt,
+            tokens,
+        ) {
+            changed = true;
+        }
+
+        let wp_blur_txt = format!("{:.1}", wp.blur);
+        if slider_row(
+            ui,
+            "模糊度",
+            &mut wp.blur,
+            0.0..=24.0,
+            0.5,
+            &wp_blur_txt,
+            tokens,
+        ) {
+            changed = true;
+        }
+    } else {
+        setting_row(ui, "背景图片", tokens, |ui| {
+            if ui
+                .button("选择图片")
+                .icon(IconName::FolderOpen)
+                .outline()
+                .small()
+                .clicked()
+            {
+                open_wallpaper_dialog(ui);
+            }
+        });
+    }
+
+    changed
+}
+
+fn slot_font_value(draft: &AppConfig, slot: FontSlot) -> &str {
+    match slot {
+        FontSlot::Terminal => &draft.appearance.font_family,
+        FontSlot::Cjk => &draft.appearance.cjk_font_family,
+        FontSlot::Ui => &draft.appearance.ui_font_family,
+    }
+}
+
+fn set_slot_font_value(draft: &mut AppConfig, slot: FontSlot, family: String) {
+    match slot {
+        FontSlot::Terminal => draft.appearance.font_family = family,
+        FontSlot::Cjk => draft.appearance.cjk_font_family = family,
+        FontSlot::Ui => draft.appearance.ui_font_family = family,
+    }
+}
+
+fn render_font_slot_row(
+    ui: &mut Ui<'_>,
+    state: &mut SettingsState,
+    slot: FontSlot,
+    tokens: &UiTokens,
+) -> bool {
+    let mut changed = false;
+    let is_open = state.active_font_picker == Some(slot);
+    let current = slot_font_value(&state.draft, slot).to_string();
+    let display_name = if current.trim().is_empty() {
+        "默认".to_string()
+    } else {
+        current.clone()
+    };
+
+    ui.key(slot, |ui| {
+        let chevron = if is_open {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        };
+        let clicked = setting_row(ui, slot.label(), tokens, |ui| {
+            ui.button(&display_name)
+                .icon_end(chevron)
+                .outline()
+                .small()
+                .aria_label(slot.label())
+                .clicked()
+        });
+        if clicked {
+            state.toggle_font_picker(slot);
+        }
+
+        if state.active_font_picker == Some(slot) {
+            state.ensure_fonts_loaded();
+            let mut picked_font: Option<String> = None;
+
+            let (_, picker_resp) = ui
+                .column()
+                .w_fill()
+                .mb(6)
+                .p(8)
+                .gap(6)
+                .rounded(tokens.radius_md)
+                .bg(tokens.panel_bg)
+                .border(1, tokens.border_focus.alpha(0.65))
+                .children_with_response(|ui| {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text_input(&mut state.font_search)
+                            .placeholder("搜索系统字体")
+                            .icon(IconName::Search)
+                            .small()
+                            .w_fill()
+                            .clearable()
+                            .aria_label("搜索系统字体");
+
+                        if pill_button(ui, "仅等宽", None, state.mono_only, tokens).clicked() {
+                            state.mono_only = !state.mono_only;
+                        }
+
+                        if icon_button(ui, IconName::Refresh, "刷新字体", false, tokens).clicked() {
+                            state.refresh_fonts();
+                        }
+                    });
+
+                    let filtered =
+                        filter_system_fonts(&state.system_fonts, &state.font_search, state.mono_only);
+
+                    ui.scroll()
+                        .w_fill()
+                        .max_h(190)
+                        .scrollbar_gutter()
+                        .gap(2)
+                        .children(|ui| {
+                            if filtered.is_empty() {
+                                empty_state(ui, IconName::Font, "无匹配字体", None, tokens);
+                                return;
+                            }
+
+                            for font in filtered {
+                                let selected = current.eq_ignore_ascii_case(&font.name);
+                                let row_bg = if selected {
+                                    tokens.active_bg
+                                } else {
+                                    tokens.panel_bg.alpha(0.0)
+                                };
+                                let cjk_alias = font
+                                    .aliases
+                                    .iter()
+                                    .find(|a| !a.is_ascii() && !a.eq_ignore_ascii_case(&font.name))
+                                    .map(String::as_str);
+                                let (_, row_resp) = ui.key((slot, &font.name), |ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .h(28)
+                                        .px(8)
+                                        .gap(8)
+                                        .items_center()
+                                        .rounded(tokens.radius_sm)
+                                        .bg(row_bg)
+                                        .hover(|s| s.bg(tokens.hover_bg))
+                                        .children_with_response(|ui| {
+                                            ui.text(&font.name)
+                                                .text_size(12.5)
+                                                .text_color(tokens.fg_primary)
+                                                .when(selected, |t| t.font_medium())
+                                                .truncate();
+                                            if let Some(alias) = cjk_alias {
+                                                ui.text(alias)
+                                                    .text_size(11)
+                                                    .text_color(tokens.fg_muted)
+                                                    .truncate();
+                                            }
+                                            ui.spacer();
+                                            if font.monospaced {
+                                                ui.row()
+                                                    .px(5)
+                                                    .py(1)
+                                                    .rounded(tokens.radius_sm)
+                                                    .bg(tokens.surface_bg)
+                                                    .children(|ui| {
+                                                        ui.text("等宽")
+                                                            .text_size(10.5)
+                                                            .text_color(tokens.fg_muted);
+                                                    });
+                                            }
+                                            if selected {
+                                                ui.icon(IconName::Check)
+                                                    .size(13)
+                                                    .text_color(tokens.accent);
+                                            }
+                                        })
+                                });
+                                if row_resp.clicked() {
+                                    picked_font = Some(font.name.clone());
+                                }
+                            }
+                        });
+                });
+
+            if state.just_opened_font_picker {
+                ui.scroll_into_view(&picker_resp);
+                state.just_opened_font_picker = false;
+            }
+
+            if let Some(family) = picked_font {
+                if !current.eq_ignore_ascii_case(&family) {
+                    set_slot_font_value(&mut state.draft, slot, family);
+                    changed = true;
+                }
+                state.close_font_picker();
+            }
+        }
+    });
 
     changed
 }
@@ -475,8 +984,10 @@ fn render_theme_swatch_card(
         .border(if selected { 1.5 } else { 1.0 }, border_color)
         .hover(|s| s.bg(tokens.hover_bg))
         .children_with_response(|ui| {
-            // Miniature terminal preview swatch
-            ui.canvas(Sizing::FILL, 36).paint(move |p| {
+            // Miniature terminal preview swatch (pointer_events_none so clicks pass to card!)
+            ui.canvas(Sizing::FILL, 36)
+                .pointer_events_none()
+                .paint(move |p| {
                 let (w, h) = p.size();
                 p.rounded(Rect::new(0.0, 0.0, w, h), 4.0, bg);
                 p.rect(Rect::new(0.0, 0.0, w, 9.0), chrome);

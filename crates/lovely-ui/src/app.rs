@@ -2,14 +2,16 @@
 //! `lovely-config`, `lovely-term`, `lovely-ai`, `lovely-win`, and all `lovely-ui` views.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use cpui::{
-    App, AppControl, Frame, Key, KeyCode as CpuiKeyCode, MotionEffect, Rect, Shortcut, Sizing, Ui,
-    Waker, Window,
+    App, AppControl, Color, Frame, Key, KeyCode as CpuiKeyCode, MotionEffect, Rect, Shortcut,
+    Sizing, Ui, Waker, Window,
 };
 use lovely_ai::{
     AiClient, AiRequestHandle, AiStreamEvent, ChatMessage, FailedCommandContext, InlineAiMode,
@@ -19,7 +21,8 @@ use lovely_config::{
     AppConfig, BackdropMode, ConfigEvent, ConfigManager, HistoryEntry, HistoryStore, KeyAction,
     KeyChord, KeyCode as ConfigKeyCode, KeybindingMap, Modifiers as ConfigModifiers, SessionState,
     SessionStore, ShellKind, ShellProfile, SnippetEntry, SnippetStore, SplitNodeState,
-    SshHostEntry, SshStore, TabState, ThemePalette, WorkspaceState, builtin_themes,
+    SshHostEntry, SshStore, TabState, ThemePalette, WallpaperConfig, WallpaperScope,
+    WorkspaceState, builtin_themes,
 };
 use lovely_term::{
     DetectedLink, FocusDirection, GitStatusInfo, GitStatusMonitor, LinkTarget, PaneId,
@@ -45,17 +48,53 @@ use crate::model::{
     TerminalPaneAction, TerminalPaneMeta, TitlebarAction, TitlebarView, ToastState, ToastTone,
     WorkspaceSummary,
 };
-use crate::settings_view::{SettingsAction, SettingsState, SettingsTab, render_settings_modal};
+use crate::settings_view::{
+    FontSlot, SettingsAction, SettingsState, SettingsTab, SettingsViewContext,
+    render_settings_modal_with_context,
+};
 use crate::sidebar::render_sidebar;
-use crate::split_view::{SplitDragState, render_split_tree};
+use crate::split_view::{SplitDragState, render_split_tree_with_wallpaper};
 use crate::statusbar::render_statusbar;
-use crate::terminal_view::{PanePaintJob, TerminalViewState, paint_terminal_pane};
-use crate::theme_bridge::UiTokens;
+use crate::terminal_view::{
+    PanePaintJob, TerminalViewState, WallpaperBackdrop, paint_terminal_pane,
+};
+use crate::theme_bridge::{
+    SystemFontEntry, UiTokens, apply_runtime_fonts, list_installed_fonts, with_alpha,
+};
 use crate::titlebar::{TitlebarUiState, render_titlebar};
+use crate::wallpaper::{RenderedWallpaper, WallpaperCache, WallpaperImage, paint_wallpaper_rect};
 
 const TOAST_DURATION: Duration = Duration::from_secs(2);
 const DEFAULT_COLS: u16 = 100;
 const DEFAULT_ROWS: u16 = 30;
+const WALLPAPER_WINDOW_TAG: u32 = 1;
+const WALLPAPER_VIEWPORT_TAG: u32 = 2;
+const FIRST_PANE_AREA_TAG: u32 = 100;
+
+#[derive(Clone)]
+struct WallpaperPaintJob {
+    rendered: RenderedWallpaper,
+    origin_logical: (f32, f32),
+    scale: f32,
+    overlay_tint: Color,
+}
+
+impl WallpaperPaintJob {
+    fn revision(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.rendered.revision.hash(&mut h);
+        self.rendered.width_px.hash(&mut h);
+        self.rendered.height_px.hash(&mut h);
+        self.origin_logical.0.to_bits().hash(&mut h);
+        self.origin_logical.1.to_bits().hash(&mut h);
+        self.scale.to_bits().hash(&mut h);
+        self.overlay_tint.r.to_bits().hash(&mut h);
+        self.overlay_tint.g.to_bits().hash(&mut h);
+        self.overlay_tint.b.to_bits().hash(&mut h);
+        self.overlay_tint.a.to_bits().hash(&mut h);
+        h.finish()
+    }
+}
 
 struct PaneRecord {
     custom_area_tag: u32,
@@ -163,6 +202,18 @@ pub struct LovelyApp {
     force_quit: bool,
     pending_clipboard_copy: Option<String>,
     desktop: DesktopRuntime,
+
+    // Live system font discovery & hot-reload tracking
+    fonts_rx: Option<mpsc::Receiver<Vec<SystemFontEntry>>>,
+    applied_font_key: (String, String, String),
+    last_font_revision: u64,
+
+    // Software wallpaper cache & paint jobs
+    wallpaper_cache: WallpaperCache,
+    demo_wallpaper_path: Option<String>,
+    wallpaper_window_job: Option<WallpaperPaintJob>,
+    wallpaper_viewport_job: Option<WallpaperPaintJob>,
+    last_viewport_rect: Rect,
 }
 
 impl LovelyApp {
@@ -215,7 +266,23 @@ impl LovelyApp {
             .unwrap_or_else(|| discovered_ssh.clone());
 
         let (term_tx, term_rx) = mpsc::channel::<TermWakeupEvent>();
-        let settings_state = SettingsState::new(&config);
+        let mut settings_state = SettingsState::new(&config);
+        settings_state.fonts_loading = true;
+
+        // Pre-warm OS font catalog on a background thread so opening Settings never stutters.
+        let (fonts_tx, fonts_rx) = mpsc::channel::<Vec<SystemFontEntry>>();
+        let font_wake = Arc::clone(&wake_fn);
+        let _ = std::thread::Builder::new()
+            .name("lovely-font-scan".into())
+            .spawn(move || {
+                let fonts = list_installed_fonts();
+                let _ = fonts_tx.send(fonts);
+                font_wake();
+            });
+
+        let applied_font_key = font_key_for(&config);
+        let mut wallpaper_cache = WallpaperCache::new();
+        wallpaper_cache.ensure_loaded(config.appearance.wallpaper.path.as_deref());
 
         let mut app = Self {
             is_headless: false,
@@ -238,7 +305,7 @@ impl LovelyApp {
             sessions: HashMap::new(),
             view_states: HashMap::new(),
             paint_jobs: HashMap::new(),
-            next_area_tag: 1,
+            next_area_tag: FIRST_PANE_AREA_TAG,
             waker_slot,
             wake_pending,
             term_tx,
@@ -264,6 +331,14 @@ impl LovelyApp {
                 single_instance,
                 ..DesktopRuntime::default()
             },
+            fonts_rx: Some(fonts_rx),
+            applied_font_key,
+            last_font_revision: 0,
+            wallpaper_cache,
+            demo_wallpaper_path: None,
+            wallpaper_window_job: None,
+            wallpaper_viewport_job: None,
+            last_viewport_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         };
 
         let restored = app.config.terminal.restore_session
@@ -298,7 +373,11 @@ impl LovelyApp {
         let palette = config.theme();
         let tokens = UiTokens::from_palette(&palette);
         let keymap = config.keybinding_map();
-        let settings_state = SettingsState::new(&config);
+        let mut settings_state = SettingsState::new(&config);
+        settings_state.set_system_fonts(list_installed_fonts());
+        let applied_font_key = font_key_for(&config);
+        let mut wallpaper_cache = WallpaperCache::new();
+        wallpaper_cache.ensure_loaded(config.appearance.wallpaper.path.as_deref());
         let (term_tx, term_rx) = mpsc::channel::<TermWakeupEvent>();
 
         let mut app = Self {
@@ -322,7 +401,7 @@ impl LovelyApp {
             sessions: HashMap::new(),
             view_states: HashMap::new(),
             paint_jobs: HashMap::new(),
-            next_area_tag: 1,
+            next_area_tag: FIRST_PANE_AREA_TAG,
             waker_slot: Arc::new(OnceLock::new()),
             wake_pending: Arc::new(AtomicBool::new(false)),
             term_tx,
@@ -353,6 +432,14 @@ impl LovelyApp {
             force_quit: false,
             pending_clipboard_copy: None,
             desktop: DesktopRuntime::default(),
+            fonts_rx: None,
+            applied_font_key,
+            last_font_revision: 0,
+            wallpaper_cache,
+            demo_wallpaper_path: None,
+            wallpaper_window_job: None,
+            wallpaper_viewport_job: None,
+            last_viewport_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         };
 
         app.populate_demo_workspaces();
@@ -375,6 +462,48 @@ impl LovelyApp {
     pub fn set_theme(&mut self, theme_id: &str) {
         self.config.appearance.theme_id = theme_id.to_string();
         self.apply_config_update(self.config.clone(), false);
+    }
+
+    /// Inject an in-memory wallpaper directly for deterministic `cpui-test` visual tests.
+    pub fn set_demo_wallpaper(&mut self, name: &str, image: WallpaperImage) {
+        self.demo_wallpaper_path = Some(name.to_string());
+        self.config.appearance.wallpaper.path = Some(name.to_string());
+        self.wallpaper_cache.set_image_direct(name, image);
+        self.settings_state.draft.appearance.wallpaper = self.config.appearance.wallpaper.clone();
+        for vs in self.view_states.values_mut() {
+            vs.bump_revision();
+        }
+    }
+
+    /// Mutate active wallpaper settings (scope, fit, opacity, blur, clear) cleanly in tests.
+    pub fn update_wallpaper_config(&mut self, f: impl FnOnce(&mut WallpaperConfig)) {
+        let mut cfg = self.config.clone();
+        f(&mut cfg.appearance.wallpaper);
+        self.apply_config_update(cfg, false);
+        self.settings_state.draft.appearance.wallpaper = self.config.appearance.wallpaper.clone();
+    }
+
+    /// Update all 3 font family slots (`font_family`, `cjk_font_family`, `ui_font_family`).
+    pub fn set_fonts(&mut self, terminal: &str, cjk: &str, ui_font: &str) {
+        let mut cfg = self.config.clone();
+        cfg.appearance.font_family = terminal.to_string();
+        cfg.appearance.cjk_font_family = cjk.to_string();
+        cfg.appearance.ui_font_family = ui_font.to_string();
+        self.apply_config_update(cfg, false);
+        self.settings_state.draft.appearance = self.config.appearance.clone();
+    }
+
+    /// Open Settings on `外观` with the searchable font picker expanded for `slot`.
+    pub fn open_settings_font_picker(&mut self, slot: FontSlot) {
+        self.open_settings(SettingsTab::Appearance);
+        if self.settings_state.active_font_picker != Some(slot) {
+            self.settings_state.toggle_font_picker(slot);
+        }
+    }
+
+    /// Most recently observed CPUI `FontSystem::revision()`.
+    pub fn last_font_revision(&self) -> u64 {
+        self.last_font_revision
     }
 
     pub fn set_sidebar_section(&mut self, section: SidebarSection) {
@@ -537,7 +666,7 @@ impl LovelyApp {
 
     fn allocate_tag(&mut self) -> u32 {
         let tag = self.next_area_tag;
-        self.next_area_tag = self.next_area_tag.wrapping_add(1).max(1);
+        self.next_area_tag = self.next_area_tag.wrapping_add(1).max(FIRST_PANE_AREA_TAG);
         tag
     }
 
@@ -988,12 +1117,101 @@ impl LovelyApp {
     // Config, session persistence & search synchronization
     // -----------------------------------------------------------------------
 
+    fn sync_wallpaper_cache(&mut self) {
+        if self.demo_wallpaper_path.is_some()
+            && self.config.appearance.wallpaper.path == self.demo_wallpaper_path
+        {
+            return;
+        }
+        self.demo_wallpaper_path = None;
+        self.wallpaper_cache
+            .ensure_loaded(self.config.appearance.wallpaper.path.as_deref());
+    }
+
+    fn drain_font_discovery(&mut self) {
+        let mut received = None;
+        if let Some(ref rx) = self.fonts_rx
+            && let Ok(fonts) = rx.try_recv()
+        {
+            received = Some(fonts);
+        }
+        if let Some(fonts) = received {
+            self.settings_state.set_system_fonts(fonts);
+            self.fonts_rx = None;
+        }
+    }
+
+    fn sync_runtime_fonts(&mut self, ui: &mut Ui<'_>) {
+        let desired = font_key_for(&self.config);
+        if desired != self.applied_font_key {
+            if apply_runtime_fonts(ui, &self.config.appearance) {
+                for vs in self.view_states.values_mut() {
+                    vs.bump_revision();
+                }
+                ui.request_repaint();
+            }
+            self.applied_font_key = desired;
+        }
+        self.last_font_revision = ui.font_system().revision();
+    }
+
+    fn apply_dwm_if_needed(&mut self, ui: &Ui<'_>) {
+        if self.is_headless {
+            return;
+        }
+        let hwnd = extract_hwnd(ui);
+        if hwnd == 0 {
+            return;
+        }
+        let opacity_bucket = (self.config.appearance.window_opacity * 100.0).round() as u8;
+        let desired = (
+            hwnd,
+            self.palette.is_dark,
+            self.config.appearance.backdrop,
+            opacity_bucket,
+        );
+        if self.desktop.last_dwm_state != Some(desired) {
+            apply_window_appearance(
+                hwnd,
+                self.palette.is_dark,
+                self.config.appearance.backdrop,
+                self.config.appearance.window_opacity,
+            );
+            self.desktop.last_dwm_state = Some(desired);
+        }
+    }
+
+    fn compute_frame_tokens(&self, window_wp: bool) -> UiTokens {
+        if !window_wp {
+            return self.tokens;
+        }
+        let wp_opacity = self.config.appearance.wallpaper.opacity.clamp(0.05, 1.0);
+        let mut frosted = self.tokens.with_window_wallpaper();
+        let chrome_alpha = if self.palette.is_dark {
+            (1.0 - wp_opacity * 0.58).clamp(0.38, 0.96)
+        } else {
+            (1.0 - wp_opacity * 0.44).clamp(0.52, 0.96)
+        };
+        let panel_alpha = if self.palette.is_dark {
+            (chrome_alpha - 0.02).clamp(0.36, 0.95)
+        } else {
+            (chrome_alpha - 0.02).clamp(0.50, 0.95)
+        };
+        let surface_alpha = wallpaper_scrim_alpha(wp_opacity, self.palette.is_dark);
+        frosted.chrome_bg = with_alpha(self.tokens.chrome_bg, chrome_alpha);
+        frosted.panel_bg = with_alpha(self.tokens.panel_bg, panel_alpha);
+        frosted.surface_bg = with_alpha(self.tokens.surface_bg, surface_alpha);
+        frosted.terminal_bg = with_alpha(self.tokens.terminal_bg, surface_alpha);
+        frosted
+    }
+
     fn apply_config_update(&mut self, mut new_cfg: AppConfig, persist: bool) {
         new_cfg.sanitize();
         self.config = new_cfg;
         self.palette = self.config.theme();
         self.tokens = UiTokens::from_palette(&self.palette);
         self.keymap = self.config.keybinding_map();
+        self.sync_wallpaper_cache();
 
         let opts = self.current_session_options();
         for session in self.sessions.values() {
@@ -1012,6 +1230,9 @@ impl LovelyApp {
         }
 
         self.sync_quake_hotkey();
+        if let Some(waker) = self.waker_slot.get() {
+            waker.wake();
+        }
     }
 
     fn sync_quake_hotkey(&mut self) {
@@ -3000,6 +3221,7 @@ impl App for LovelyApp {
         }
 
         self.drain_config_events();
+        self.drain_font_discovery();
         self.drain_terminal_events();
         self.drain_ai_stream();
 
@@ -3034,11 +3256,26 @@ impl App for LovelyApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Poll background channels first so theme/font/wallpaper changes take effect this frame.
+        self.drain_config_events();
+        self.drain_font_discovery();
+        self.drain_terminal_events();
+        self.drain_ai_stream();
+
+        // Sync live runtime font changes (arbitrary Windows system fonts) before measuring layout.
+        self.sync_runtime_fonts(ui);
+
+        let wp_cfg = self.config.appearance.wallpaper.clone();
+        let has_wp = wp_cfg.is_active() && self.wallpaper_cache.has_image();
+        let window_wp = has_wp && wp_cfg.scope == WallpaperScope::Window;
+        let terminal_wp = has_wp && wp_cfg.scope == WallpaperScope::Terminal;
+        let frame_tokens = self.compute_frame_tokens(window_wp);
+
         // Keep CPUI theme synced atomically with active LovelyShell palette (disable
         // `MotionEffect::Feedback` theme crossfade so built-in CPUI buttons never desync
         // from `UiTokens` on dark <-> light switches).
         ui.set_theme(
-            self.tokens
+            frame_tokens
                 .to_cpui_theme()
                 .with_motion_effect(MotionEffect::Feedback, false),
         );
@@ -3050,27 +3287,7 @@ impl App for LovelyApp {
         }
 
         // Apply Win11 DWM rounded corners, dark titlebar, backdrop material & opacity.
-        if !self.is_headless {
-            let hwnd = extract_hwnd(ui);
-            if hwnd != 0 {
-                let opacity_bucket = (self.config.appearance.window_opacity * 100.0).round() as u8;
-                let desired = (
-                    hwnd,
-                    self.palette.is_dark,
-                    self.config.appearance.backdrop,
-                    opacity_bucket,
-                );
-                if self.desktop.last_dwm_state != Some(desired) {
-                    apply_window_appearance(
-                        hwnd,
-                        self.palette.is_dark,
-                        self.config.appearance.backdrop,
-                        self.config.appearance.window_opacity,
-                    );
-                    self.desktop.last_dwm_state = Some(desired);
-                }
-            }
-        }
+        self.apply_dwm_if_needed(ui);
 
         // Expire transient toast cleanly.
         if let Some(ref toast) = self.toast {
@@ -3081,11 +3298,6 @@ impl App for LovelyApp {
             }
         }
 
-        // Poll background channels on frames driven by UI input too.
-        self.drain_config_events();
-        self.drain_terminal_events();
-        self.drain_ai_stream();
-
         let shortcut_consumed = self.handle_global_shortcuts(ui);
         let overlay_blocks_terminal = self.palette_state.open
             || self.settings_state.open
@@ -3095,6 +3307,79 @@ impl App for LovelyApp {
             || self.titlebar_state.workspace_menu_open
             || self.titlebar_state.profile_menu_open;
         let terminal_input_blocked = overlay_blocks_terminal || shortcut_consumed;
+
+        // Pre-render cached software wallpaper for this frame's physical viewport dimensions.
+        self.wallpaper_window_job = None;
+        self.wallpaper_viewport_job = None;
+        let (win_w, win_h) = ui.window_size();
+        let scale = ui.scale_factor().max(0.5);
+        let scrim_alpha = wallpaper_scrim_alpha(wp_cfg.opacity, self.palette.is_dark);
+        let term_tint = with_alpha(self.tokens.terminal_bg, scrim_alpha);
+
+        let mut terminal_backdrop: Option<WallpaperBackdrop> = None;
+        if window_wp {
+            let wp_w = (win_w * scale).round().max(1.0) as u32;
+            let wp_h = (win_h * scale).round().max(1.0) as u32;
+            if let Some(rendered) = self
+                .wallpaper_cache
+                .render_for_viewport(wp_w, wp_h, wp_cfg.fit, wp_cfg.blur, self.palette.terminal_bg)
+                .cloned()
+            {
+                terminal_backdrop = Some(WallpaperBackdrop {
+                    rgba: Arc::clone(&rendered.rgba),
+                    width_px: rendered.width_px,
+                    height_px: rendered.height_px,
+                    origin_logical: (0.0, 0.0),
+                    scale,
+                    tint: term_tint,
+                    revision: rendered.revision,
+                });
+                self.wallpaper_window_job = Some(WallpaperPaintJob {
+                    rendered,
+                    origin_logical: (0.0, 0.0),
+                    scale,
+                    overlay_tint: Color::hex(0).alpha(0.0),
+                });
+            }
+        } else if terminal_wp {
+            let fallback_x = if self.config.appearance.sidebar_visible {
+                self.config.appearance.sidebar_width
+            } else {
+                0.0
+            };
+            let fallback_y = frame_tokens.titlebar_height;
+            let fallback_w = (win_w - fallback_x).max(1.0);
+            let fallback_h = (win_h - frame_tokens.titlebar_height - frame_tokens.statusbar_height)
+                .max(1.0);
+            let vp_rect = if self.last_viewport_rect.w > 1.0 && self.last_viewport_rect.h > 1.0 {
+                self.last_viewport_rect
+            } else {
+                Rect::new(fallback_x, fallback_y, fallback_w, fallback_h)
+            };
+            let wp_w = (vp_rect.w * scale).round().max(1.0) as u32;
+            let wp_h = (vp_rect.h * scale).round().max(1.0) as u32;
+            if let Some(rendered) = self
+                .wallpaper_cache
+                .render_for_viewport(wp_w, wp_h, wp_cfg.fit, wp_cfg.blur, self.palette.terminal_bg)
+                .cloned()
+            {
+                terminal_backdrop = Some(WallpaperBackdrop {
+                    rgba: Arc::clone(&rendered.rgba),
+                    width_px: rendered.width_px,
+                    height_px: rendered.height_px,
+                    origin_logical: (vp_rect.x, vp_rect.y),
+                    scale,
+                    tint: term_tint,
+                    revision: rendered.revision,
+                });
+                self.wallpaper_viewport_job = Some(WallpaperPaintJob {
+                    rendered,
+                    origin_logical: (vp_rect.x, vp_rect.y),
+                    scale,
+                    overlay_tint: term_tint,
+                });
+            }
+        }
 
         // Build per-frame view models.
         let titlebar_view = self.build_titlebar_view(ui);
@@ -3109,21 +3394,51 @@ impl App for LovelyApp {
         let mut split_actions = Vec::new();
         let mut pane_actions = Vec::new();
         let mut statusbar_actions = Vec::new();
+        let mut measured_vp_rect: Option<Rect> = None;
 
         self.paint_jobs.clear();
 
-        // Root layout: Titlebar -> (Sidebar | Main Split Viewport) -> Statusbar
-        ui.column()
-            .fill()
-            .bg(self.tokens.chrome_bg)
-            .children(|ui| {
-                titlebar_actions =
-                    render_titlebar(ui, &titlebar_view, &mut self.titlebar_state, &self.tokens);
+        let transparent = Color::hex(0).alpha(0.0);
+        let root_bg = if self.wallpaper_window_job.is_some() {
+            transparent
+        } else {
+            frame_tokens.chrome_bg
+        };
+        let middle_bg = if self.wallpaper_window_job.is_some() {
+            transparent
+        } else {
+            frame_tokens.surface_bg
+        };
+        let wp_window_rev = self
+            .wallpaper_window_job
+            .as_ref()
+            .map(WallpaperPaintJob::revision);
+        let wp_viewport_rev = self
+            .wallpaper_viewport_job
+            .as_ref()
+            .map(WallpaperPaintJob::revision);
+
+        // Root layout: optional full-window wallpaper beneath Titlebar -> (Sidebar | Main Split Viewport) -> Statusbar
+        ui.stack().fill().children(|ui| {
+            if let Some(wp_rev) = wp_window_rev {
+                ui.custom_area(WALLPAPER_WINDOW_TAG, Sizing::FILL, Sizing::FILL)
+                    .opaque()
+                    .pointer_events_none()
+                    .revision(wp_rev);
+            }
+
+            ui.column().fill().bg(root_bg).children(|ui| {
+                titlebar_actions = render_titlebar(
+                    ui,
+                    &titlebar_view,
+                    &mut self.titlebar_state,
+                    &frame_tokens,
+                );
 
                 ui.row()
                     .w_fill()
                     .h(Sizing::FILL)
-                    .bg(self.tokens.surface_bg)
+                    .bg(middle_bg)
                     .children(|ui| {
                         if self.config.appearance.sidebar_visible {
                             let ai_streaming = matches!(
@@ -3146,117 +3461,180 @@ impl App for LovelyApp {
                                 ai_model_name: &self.config.ai.model,
                                 ai_error: self.ai_error.as_deref(),
                             };
-                            sidebar_actions =
-                                render_sidebar(ui, &sb_view, &mut self.sidebar_state, &self.tokens);
+                            sidebar_actions = render_sidebar(
+                                ui,
+                                &sb_view,
+                                &mut self.sidebar_state,
+                                &frame_tokens,
+                            );
                         }
 
                         // Main recursive split-pane terminal viewport
-                        ui.column()
+                        let vp_bg = if wp_window_rev.is_some() || wp_viewport_rev.is_some() {
+                            transparent
+                        } else {
+                            frame_tokens.surface_bg
+                        };
+                        let (_, vp_resp) = ui
+                            .stack()
                             .w(Sizing::FILL)
                             .h_fill()
-                            .p(4)
-                            .bg(self.tokens.surface_bg)
-                            .children(|ui| {
-                                if let Some(active_ws_pos) = self
-                                    .workspaces
-                                    .iter()
-                                    .position(|w| w.id == self.active_workspace_id)
-                                    && let Some(active_tab_pos) = self.workspaces[active_ws_pos]
-                                        .active_tab_id
-                                        .and_then(|tid| {
-                                            self.workspaces[active_ws_pos]
-                                                .tabs
-                                                .iter()
-                                                .position(|t| t.id == tid)
-                                        })
-                                        .or_else(|| {
-                                            (!self.workspaces[active_ws_pos].tabs.is_empty())
-                                                .then_some(0)
-                                        })
-                                {
-                                    let tab =
-                                        &mut self.workspaces[active_ws_pos].tabs[active_tab_pos];
-                                    let active_pid = tab.active_pane_id;
-                                    let pane_ids = tab.split_root.pane_ids();
-                                    let mut metas = HashMap::with_capacity(pane_ids.len());
-                                    for pid in pane_ids {
-                                        if let Some(pane) = self.panes.get(&pid) {
-                                            let rev = self
-                                                .sessions
-                                                .get(&pid)
-                                                .map(|s| s.revision())
-                                                .unwrap_or(1);
-                                            let cwd = self
-                                                .sessions
-                                                .get(&pid)
-                                                .and_then(|s| s.cwd())
-                                                .or_else(|| pane.fallback_cwd.clone());
-                                            metas.insert(
-                                                pid,
-                                                TerminalPaneMeta {
-                                                    pane_id: pid,
-                                                    custom_area_tag: pane.custom_area_tag,
-                                                    focused: pid == active_pid,
-                                                    revision: rev,
-                                                    title: pane.profile_name.clone(),
-                                                    cwd,
-                                                    wsl_distro: pane.wsl_distro.clone(),
-                                                    font_family: self
-                                                        .config
-                                                        .appearance
-                                                        .font_family
-                                                        .clone(),
-                                                    font_size: self.config.appearance.font_size,
-                                                    line_height: self.config.appearance.line_height,
-                                                    cursor_blink: self.config.terminal.cursor_blink,
-                                                    inactive_dim: if self.palette.is_dark {
-                                                        self.config.appearance.inactive_pane_dim
-                                                    } else {
-                                                        self.config.appearance.inactive_pane_dim
-                                                            * 0.45
-                                                    },
-                                                    copy_on_select: self
-                                                        .config
-                                                        .terminal
-                                                        .copy_on_select,
-                                                    right_click_paste: self
-                                                        .config
-                                                        .terminal
-                                                        .right_click_paste,
-                                                    padding_x: self.config.appearance.padding_x,
-                                                    padding_y: self.config.appearance.padding_y,
-                                                },
-                                            );
-                                        }
-                                    }
-
-                                    let res = render_split_tree(
-                                        ui,
-                                        &tab.split_root,
-                                        tab.zoomed_pane,
-                                        tab.broadcast_active,
-                                        &mut tab.split_drag,
-                                        &metas,
-                                        &self.sessions,
-                                        &mut self.view_states,
-                                        &self.tokens,
-                                        &self.palette,
-                                        self.config.terminal.cursor_style,
-                                        terminal_input_blocked,
-                                    );
-                                    split_actions = res.actions;
-                                    pane_actions = res.pane_actions;
-                                    for job in res.paint_jobs {
-                                        self.paint_jobs.insert(job.tag, job);
-                                    }
+                            .bg(vp_bg)
+                            .children_with_response(|ui| {
+                                if let Some(vp_rev) = wp_viewport_rev {
+                                    ui.custom_area(
+                                        WALLPAPER_VIEWPORT_TAG,
+                                        Sizing::FILL,
+                                        Sizing::FILL,
+                                    )
+                                    .opaque()
+                                    .pointer_events_none()
+                                    .revision(vp_rev);
                                 }
+
+                                ui.column()
+                                    .fill()
+                                    .p(4)
+                                    .bg(if wp_window_rev.is_some() {
+                                        frame_tokens.surface_bg
+                                    } else {
+                                        transparent
+                                    })
+                                    .children(|ui| {
+                                        if let Some(active_ws_pos) = self
+                                            .workspaces
+                                            .iter()
+                                            .position(|w| w.id == self.active_workspace_id)
+                                            && let Some(active_tab_pos) = self.workspaces
+                                                [active_ws_pos]
+                                                .active_tab_id
+                                                .and_then(|tid| {
+                                                    self.workspaces[active_ws_pos]
+                                                        .tabs
+                                                        .iter()
+                                                        .position(|t| t.id == tid)
+                                                })
+                                                .or_else(|| {
+                                                    (!self.workspaces[active_ws_pos]
+                                                        .tabs
+                                                        .is_empty())
+                                                    .then_some(0)
+                                                })
+                                        {
+                                            let tab = &mut self.workspaces[active_ws_pos].tabs
+                                                [active_tab_pos];
+                                            let active_pid = tab.active_pane_id;
+                                            let pane_ids = tab.split_root.pane_ids();
+                                            let mut metas = HashMap::with_capacity(pane_ids.len());
+                                            for pid in pane_ids {
+                                                if let Some(pane) = self.panes.get(&pid) {
+                                                    let rev = self
+                                                        .sessions
+                                                        .get(&pid)
+                                                        .map(|s| s.revision())
+                                                        .unwrap_or(1);
+                                                    let cwd = self
+                                                        .sessions
+                                                        .get(&pid)
+                                                        .and_then(|s| s.cwd())
+                                                        .or_else(|| pane.fallback_cwd.clone());
+                                                    metas.insert(
+                                                        pid,
+                                                        TerminalPaneMeta {
+                                                            pane_id: pid,
+                                                            custom_area_tag: pane.custom_area_tag,
+                                                            focused: pid == active_pid,
+                                                            revision: rev,
+                                                            title: pane.profile_name.clone(),
+                                                            cwd,
+                                                            wsl_distro: pane.wsl_distro.clone(),
+                                                            font_family: self
+                                                                .config
+                                                                .appearance
+                                                                .font_family
+                                                                .clone(),
+                                                            font_size: self
+                                                                .config
+                                                                .appearance
+                                                                .font_size,
+                                                            line_height: self
+                                                                .config
+                                                                .appearance
+                                                                .line_height,
+                                                            cursor_blink: self
+                                                                .config
+                                                                .terminal
+                                                                .cursor_blink,
+                                                            inactive_dim: if self.palette.is_dark {
+                                                                self.config
+                                                                    .appearance
+                                                                    .inactive_pane_dim
+                                                            } else {
+                                                                self.config
+                                                                    .appearance
+                                                                    .inactive_pane_dim
+                                                                    * 0.45
+                                                            },
+                                                            copy_on_select: self
+                                                                .config
+                                                                .terminal
+                                                                .copy_on_select,
+                                                            right_click_paste: self
+                                                                .config
+                                                                .terminal
+                                                                .right_click_paste,
+                                                            padding_x: self
+                                                                .config
+                                                                .appearance
+                                                                .padding_x,
+                                                            padding_y: self
+                                                                .config
+                                                                .appearance
+                                                                .padding_y,
+                                                        },
+                                                    );
+                                                }
+                                            }
+
+                                            let res = render_split_tree_with_wallpaper(
+                                                ui,
+                                                &tab.split_root,
+                                                tab.zoomed_pane,
+                                                tab.broadcast_active,
+                                                &mut tab.split_drag,
+                                                &metas,
+                                                &self.sessions,
+                                                &mut self.view_states,
+                                                &frame_tokens,
+                                                &self.palette,
+                                                self.config.terminal.cursor_style,
+                                                terminal_input_blocked,
+                                                terminal_backdrop.as_ref(),
+                                            );
+                                            split_actions = res.actions;
+                                            pane_actions = res.pane_actions;
+                                            for job in res.paint_jobs {
+                                                self.paint_jobs.insert(job.tag, job);
+                                            }
+                                        }
+                                    });
                             });
+                        measured_vp_rect = Some(vp_resp.rect());
                     });
 
-                statusbar_actions = render_statusbar(ui, &statusbar_view, &self.tokens);
+                statusbar_actions = render_statusbar(ui, &statusbar_view, &frame_tokens);
             });
+        });
+
+        if let Some(r) = measured_vp_rect
+            && r.w > 1.0
+            && r.h > 1.0
+        {
+            self.last_viewport_rect = r;
+        }
 
         // Floating overlays (Z-ordered: search -> AI inline -> gutter menu -> toast -> palette -> settings)
+        // Use opaque/crisp `self.tokens` for elevated modals and cards so overlays remain crystal clear.
         let mut overlay_actions = Vec::new();
         overlay_actions.extend(render_search_bar(ui, &mut self.search_state, &self.tokens));
         overlay_actions.extend(render_ai_inline_overlay(
@@ -3276,8 +3654,20 @@ impl App for LovelyApp {
             None
         };
 
-        let settings_action =
-            render_settings_modal(ui, &mut self.settings_state, &self.tokens);
+        let settings_ctx = SettingsViewContext {
+            wallpaper_thumb: self.wallpaper_cache.thumbnail(),
+            wallpaper_error: self.wallpaper_cache.error(),
+        };
+        let settings_action = render_settings_modal_with_context(
+            ui,
+            &mut self.settings_state,
+            &self.tokens,
+            settings_ctx,
+        );
+
+        let before_theme_id = self.config.appearance.theme_id.clone();
+        let before_font_key = font_key_for(&self.config);
+        let before_wp_cfg = self.config.appearance.wallpaper.clone();
 
         // Apply all collected actions cleanly after layout declaration.
         self.handle_titlebar_actions(ui, titlebar_actions);
@@ -3292,9 +3682,56 @@ impl App for LovelyApp {
         if let Some(act) = settings_action {
             self.handle_settings_action(act);
         }
+
+        // If any action updated theme, fonts, or wallpaper, sync immediately and schedule a
+        // fresh frame so CPUI never displays a stale dark/light frame after a click!
+        let theme_changed = self.config.appearance.theme_id != before_theme_id;
+        let font_changed = font_key_for(&self.config) != before_font_key;
+        let wp_changed = self.config.appearance.wallpaper != before_wp_cfg;
+        if theme_changed || font_changed || wp_changed {
+            self.sync_runtime_fonts(ui);
+            let now_has_wp =
+                self.config.appearance.wallpaper.is_active() && self.wallpaper_cache.has_image();
+            let now_window_wp =
+                now_has_wp && self.config.appearance.wallpaper.scope == WallpaperScope::Window;
+            let next_tokens = self.compute_frame_tokens(now_window_wp);
+            ui.set_theme(
+                next_tokens
+                    .to_cpui_theme()
+                    .with_motion_effect(MotionEffect::Feedback, false),
+            );
+            self.apply_dwm_if_needed(ui);
+            ui.request_repaint();
+        }
     }
 
     fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        if tag == WALLPAPER_WINDOW_TAG {
+            if let Some(ref job) = self.wallpaper_window_job {
+                paint_wallpaper_rect(
+                    frame,
+                    rect,
+                    &job.rendered,
+                    job.origin_logical,
+                    job.scale,
+                    job.overlay_tint,
+                );
+            }
+            return;
+        }
+        if tag == WALLPAPER_VIEWPORT_TAG {
+            if let Some(ref job) = self.wallpaper_viewport_job {
+                paint_wallpaper_rect(
+                    frame,
+                    rect,
+                    &job.rendered,
+                    job.origin_logical,
+                    job.scale,
+                    job.overlay_tint,
+                );
+            }
+            return;
+        }
         if let Some(job) = self.paint_jobs.get(&tag) {
             paint_terminal_pane(frame, rect, job);
         }
@@ -3304,6 +3741,23 @@ impl App for LovelyApp {
 // ---------------------------------------------------------------------------
 // Utility & conversion helpers
 // ---------------------------------------------------------------------------
+
+fn font_key_for(config: &AppConfig) -> (String, String, String) {
+    (
+        config.appearance.font_family.clone(),
+        config.appearance.cjk_font_family.clone(),
+        config.appearance.ui_font_family.clone(),
+    )
+}
+
+fn wallpaper_scrim_alpha(opacity: f32, is_dark: bool) -> f32 {
+    let op = opacity.clamp(0.05, 1.0);
+    if is_dark {
+        (1.0 - op * 0.82).clamp(0.14, 0.96)
+    } else {
+        (1.0 - op * 0.52).clamp(0.32, 0.96)
+    }
+}
 
 fn build_coalesced_wake_fn(
     waker_slot: Arc<OnceLock<Waker>>,

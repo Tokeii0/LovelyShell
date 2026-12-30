@@ -6,7 +6,9 @@
 //! routines with pixel-snapped HiDPI monospace metrics.
 
 use std::collections::hash_map::DefaultHasher;
+use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::{
@@ -32,10 +34,41 @@ pub const SCROLLBAR_WIDTH: f32 = 6.0;
 /// Standard terminal cursor blink half-period.
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
+/// Decoupled software wallpaper backdrop passed from the host window to terminal panes.
+///
+/// Holds a shared RGBA8 pixel buffer aligned to `origin_logical` at `scale`, allowing
+/// arbitrary split panes to blit seamlessly aligned sub-rectangles with zero per-pane copies.
+#[derive(Clone)]
+pub struct WallpaperBackdrop {
+    pub rgba: Arc<[u8]>,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub origin_logical: (f32, f32),
+    pub scale: f32,
+    /// Scrim/tint drawn over the wallpaper inside the terminal pane to guarantee text legibility.
+    pub tint: Color,
+    pub revision: u64,
+}
+
+impl fmt::Debug for WallpaperBackdrop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WallpaperBackdrop")
+            .field("rgba_len", &self.rgba.len())
+            .field("width_px", &self.width_px)
+            .field("height_px", &self.height_px)
+            .field("origin_logical", &self.origin_logical)
+            .field("scale", &self.scale)
+            .field("tint", &self.tint)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
 /// Per-pane mutable UI interaction state held across frames.
 #[derive(Debug, Clone)]
 pub struct TerminalViewState {
     pub local_revision: u64,
+    pub last_font_revision: u64,
     pub cell_w: f32,
     pub cell_h: f32,
     pub baseline_offset: f32,
@@ -61,6 +94,7 @@ impl Default for TerminalViewState {
     fn default() -> Self {
         Self {
             local_revision: 1,
+            last_font_revision: 0,
             cell_w: 8.0,
             cell_h: 18.0,
             baseline_offset: 13.5,
@@ -106,12 +140,15 @@ impl TerminalViewState {
     fn compute_area_revision(
         &self,
         snapshot_rev: u64,
+        font_rev: u64,
         meta: &TerminalPaneMeta,
         palette_id: &str,
         cursor_style: CursorStyle,
+        wallpaper: Option<&WallpaperBackdrop>,
     ) -> u64 {
         let mut h = DefaultHasher::new();
         snapshot_rev.hash(&mut h);
+        font_rev.hash(&mut h);
         meta.revision.hash(&mut h);
         self.local_revision.hash(&mut h);
         meta.focused.hash(&mut h);
@@ -119,6 +156,8 @@ impl TerminalViewState {
         meta.font_family.hash(&mut h);
         meta.font_size.to_bits().hash(&mut h);
         meta.line_height.to_bits().hash(&mut h);
+        meta.padding_x.to_bits().hash(&mut h);
+        meta.padding_y.to_bits().hash(&mut h);
         meta.inactive_dim.to_bits().hash(&mut h);
         palette_id.hash(&mut h);
         (cursor_style as u8).hash(&mut h);
@@ -130,6 +169,24 @@ impl TerminalViewState {
             .hash(&mut h);
         self.ime_preedit.hash(&mut h);
         self.ime_preedit_cursor.hash(&mut h);
+        match wallpaper {
+            Some(wp) => {
+                true.hash(&mut h);
+                wp.revision.hash(&mut h);
+                wp.width_px.hash(&mut h);
+                wp.height_px.hash(&mut h);
+                wp.origin_logical.0.to_bits().hash(&mut h);
+                wp.origin_logical.1.to_bits().hash(&mut h);
+                wp.scale.to_bits().hash(&mut h);
+                wp.tint.r.to_bits().hash(&mut h);
+                wp.tint.g.to_bits().hash(&mut h);
+                wp.tint.b.to_bits().hash(&mut h);
+                wp.tint.a.to_bits().hash(&mut h);
+            }
+            None => {
+                false.hash(&mut h);
+            }
+        }
         h.finish()
     }
 }
@@ -154,6 +211,7 @@ pub struct PanePaintJob {
     pub hovered_gutter_row: Option<usize>,
     pub ime_preedit: String,
     pub ime_preedit_cursor: Option<(usize, usize)>,
+    pub wallpaper: Option<WallpaperBackdrop>,
 }
 
 /// Declare a terminal pane's interactive [`cpui::CustomArea`], process keyboard/IME/mouse events,
@@ -168,11 +226,19 @@ pub fn render_terminal_pane_slot(
     palette: &ThemePalette,
     cursor_style: CursorStyle,
     input_blocked: bool,
+    wallpaper: Option<&WallpaperBackdrop>,
 ) -> (Vec<TerminalPaneAction>, PanePaintJob) {
     let mut actions = Vec::new();
     let pane_id = meta.pane_id;
 
-    // 1. Measure pixel-snapped monospace cell metrics.
+    // 1. Detect live runtime `FontSystem` updates (e.g. arbitrary Windows system font switches)
+    //    and measure pixel-snapped monospace cell metrics.
+    let font_rev = ui.font_system().revision();
+    if font_rev != state.last_font_revision {
+        state.last_font_revision = font_rev;
+        state.bump_revision();
+    }
+
     let scale = ui.scale_factor().max(0.5);
     let mono_font = mono_font_for(&meta.font_family, meta.font_size);
     let metrics = ui.font_system().metrics(mono_font).on_pixel_grid(scale);
@@ -217,7 +283,14 @@ pub fn render_terminal_pane_slot(
 
     // 3. Snapshot terminal grid once under a brief lock.
     let snapshot = session.snapshot();
-    let rev = state.compute_area_revision(snapshot.revision, meta, &palette.id, cursor_style);
+    let rev = state.compute_area_revision(
+        snapshot.revision,
+        font_rev,
+        meta,
+        &palette.id,
+        cursor_style,
+        wallpaper,
+    );
 
     // 4. Declare CPUI CustomArea with IME and pointer tracking.
     let area = ui
@@ -337,6 +410,7 @@ pub fn render_terminal_pane_slot(
         hovered_gutter_row: state.hovered_gutter_row,
         ime_preedit: state.ime_preedit.clone(),
         ime_preedit_cursor: state.ime_preedit_cursor,
+        wallpaper: wallpaper.cloned(),
     };
 
     (actions, paint_job)
@@ -830,11 +904,17 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
         let palette = &job.palette;
         let snap = &job.snapshot;
 
-        // 1. Terminal surface background.
-        frame.rect(rect, tokens.terminal_bg);
+        // 1. Terminal surface background (plus optional seamless wallpaper backdrop + tint).
+        // Because the terminal `CustomArea` is `.opaque()`, always lay down an opaque base fill
+        // first so any residual edge pixel (e.g. during window resize or letterboxed wallpaper)
+        // cleanly shows the theme background with zero ghosting from prior frames.
+        let scale = frame.scale().max(0.5);
+        frame.rect(rect, tokens.terminal_bg.alpha(1.0));
+        if let Some(ref wp) = job.wallpaper {
+            blit_wallpaper_backdrop(frame, rect, wp, scale);
+        }
 
         // 2. Recompute pixel-snapped cell metrics matching `render_terminal_pane_slot`.
-        let scale = frame.scale().max(0.5);
         let metrics = frame.metrics(job.mono_font).on_pixel_grid(scale);
         let cell_w = metrics.cell.max(4.0);
         let base_h = (metrics.ascent + metrics.descent).max(job.mono_font.size);
@@ -901,6 +981,8 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
             let baseline_y = row_y + baseline_offset;
 
             // Pass A: Coalesce adjacent cells with identical non-default background color.
+            // Unstyled `DefaultBg` cells resolve to `None` so wallpaper backdrops shine through
+            // while explicit ANSI/TrueColor, selection, search, and log-highlight backgrounds paint on top.
             let mut bg_run_start = 0usize;
             let mut bg_run_color: Option<Color> = None;
             for (col, cell) in row_cells.iter().enumerate() {
@@ -1217,6 +1299,63 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
             frame.rect(rect, veil);
         }
     });
+}
+
+/// Blit the aligned sub-rectangle of `wp.rgba` covering `rect` relative to `wp.origin_logical`,
+/// then overlay `wp.tint` for guaranteed text legibility in both dark and light themes.
+fn blit_wallpaper_backdrop(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    wp: &WallpaperBackdrop,
+    frame_scale: f32,
+) {
+    if wp.width_px == 0
+        || wp.height_px == 0
+        || wp.width_px > 65_536
+        || wp.height_px > 65_536
+        || !wp.scale.is_finite()
+        || wp.scale <= 0.0
+        || !wp.origin_logical.0.is_finite()
+        || !wp.origin_logical.1.is_finite()
+    {
+        return;
+    }
+
+    let ox_px = (wp.origin_logical.0 * frame_scale).round();
+    let oy_px = (wp.origin_logical.1 * frame_scale).round();
+    if !ox_px.is_finite()
+        || !oy_px.is_finite()
+        || ox_px.abs() > 10_000_000.0
+        || oy_px.abs() > 10_000_000.0
+    {
+        return;
+    }
+
+    let Some(expected_bytes) = (wp.width_px as usize)
+        .checked_mul(wp.height_px as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return;
+    };
+    if wp.rgba.len() < expected_bytes {
+        return;
+    }
+
+    if (wp.scale - frame_scale).abs() < 0.001 {
+        frame.pixels(wp.origin_logical, wp.width_px, wp.height_px, &wp.rgba, rect);
+    } else {
+        let dst = Rect::new(
+            wp.origin_logical.0,
+            wp.origin_logical.1,
+            wp.width_px as f32 / wp.scale,
+            wp.height_px as f32 / wp.scale,
+        );
+        frame.pixels_scaled(dst, wp.width_px, wp.height_px, &wp.rgba, rect);
+    }
+
+    if wp.tint.a.is_finite() && wp.tint.a > 0.001 {
+        frame.rect(rect, wp.tint);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -201,7 +201,7 @@ pub fn choice_chips<T: Copy + PartialEq>(
 /// Crisp filled status dot painted directly on a tiny vector canvas.
 pub fn status_dot(ui: &mut Ui<'_>, color: Color, size: f32) {
     let d = size.max(4.0);
-    ui.canvas(d, d).paint(move |p| {
+    ui.canvas(d, d).pointer_events_none().paint(move |p| {
         p.rounded(Rect::new(0.0, 0.0, d, d), d * 0.5, color);
     });
 }

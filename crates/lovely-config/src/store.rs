@@ -88,6 +88,7 @@ pub struct ConfigManager {
     paths: AppPaths,
     config: AppConfig,
     last_self_write: Arc<Mutex<Option<Instant>>>,
+    last_saved_toml: Arc<Mutex<Option<String>>>,
     _watcher: Option<RecommendedWatcher>,
     _stop_tx: Option<mpsc::Sender<()>>,
 }
@@ -107,20 +108,29 @@ impl ConfigManager {
         paths.ensure_dirs()?;
         let config_path = paths.config_file();
 
-        let (config, needs_write) = if config_path.exists() {
-            let mut parsed = read_config_toml(&config_path)?;
+        let (config, initial_raw, needs_write) = if config_path.exists() {
+            let raw = std::fs::read_to_string(&config_path).map_err(|source| ConfigError::Io {
+                path: config_path.clone(),
+                source,
+            })?;
+            let mut parsed =
+                toml::from_str::<AppConfig>(&raw).map_err(|source| ConfigError::TomlDeserialize {
+                    path: config_path.clone(),
+                    source,
+                })?;
             parsed.sanitize();
-            (parsed, false)
+            (parsed, Some(normalize_newlines(&raw)), false)
         } else {
             let mut default_cfg = AppConfig::default();
             default_cfg.sanitize();
-            (default_cfg, true)
+            (default_cfg, None, true)
         };
 
         let mut mgr = Self {
             paths,
             config,
             last_self_write: Arc::new(Mutex::new(None)),
+            last_saved_toml: Arc::new(Mutex::new(initial_raw)),
             _watcher: None,
             _stop_tx: None,
         };
@@ -148,6 +158,10 @@ impl ConfigManager {
     pub fn save(&mut self) -> Result<()> {
         self.config.sanitize();
         let serialized = toml::to_string_pretty(&self.config)?;
+        let normalized = normalize_newlines(&serialized);
+        if let Ok(mut guard) = self.last_saved_toml.lock() {
+            *guard = Some(normalized);
+        }
         if let Ok(mut guard) = self.last_self_write.lock() {
             *guard = Some(Instant::now());
         }
@@ -224,6 +238,7 @@ impl ConfigManager {
         watcher.watch(self.paths.root(), RecursiveMode::NonRecursive)?;
 
         let last_self_write = Arc::clone(&self.last_self_write);
+        let last_saved_toml = Arc::clone(&self.last_saved_toml);
         let watched_config_path = config_path.clone();
 
         std::thread::Builder::new()
@@ -252,21 +267,60 @@ impl ConfigManager {
                                 break;
                             }
 
-                            let is_self_write = last_self_write
+                            // Read current file contents once to check content equality against
+                            // the last saved TOML (handles late NTFS notify delivery cleanly).
+                            let raw = match std::fs::read_to_string(&watched_config_path) {
+                                Ok(text) => text,
+                                Err(source) => {
+                                    let within_self_window = last_self_write
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| *g)
+                                        .is_some_and(|ts| ts.elapsed() < SELF_WRITE_SUPPRESS);
+                                    if within_self_window {
+                                        continue;
+                                    }
+                                    let err = ConfigError::Io {
+                                        path: watched_config_path.clone(),
+                                        source,
+                                    };
+                                    if event_tx.send(ConfigEvent::Error(err.to_string())).is_err() {
+                                        break;
+                                    }
+                                    if let Some(ref cb) = wakeup {
+                                        cb();
+                                    }
+                                    continue;
+                                }
+                            };
+
+                            let normalized = normalize_newlines(&raw);
+                            let same_as_last_saved = last_saved_toml
                                 .lock()
                                 .ok()
-                                .and_then(|g| *g)
-                                .is_some_and(|ts| ts.elapsed() < SELF_WRITE_SUPPRESS);
-                            if is_self_write {
+                                .is_some_and(|g| g.as_deref() == Some(normalized.as_str()));
+                            if same_as_last_saved {
                                 continue;
                             }
 
-                            let msg = match read_config_toml(&watched_config_path) {
+                            let msg = match toml::from_str::<AppConfig>(&raw) {
                                 Ok(mut cfg) => {
                                     cfg.sanitize();
+                                    if let Ok(mut guard) = last_saved_toml.lock() {
+                                        *guard = Some(normalized);
+                                    }
                                     ConfigEvent::Reloaded(cfg)
                                 }
-                                Err(err) => ConfigEvent::Error(err.to_string()),
+                                Err(source) => {
+                                    if let Ok(mut guard) = last_saved_toml.lock() {
+                                        *guard = None;
+                                    }
+                                    let err = ConfigError::TomlDeserialize {
+                                        path: watched_config_path.clone(),
+                                        source,
+                                    };
+                                    ConfigEvent::Error(err.to_string())
+                                }
                             };
 
                             if event_tx.send(msg).is_err() {
@@ -298,6 +352,10 @@ impl Drop for ConfigManager {
             let _ = tx.send(());
         }
     }
+}
+
+fn normalize_newlines(input: &str) -> String {
+    input.replace("\r\n", "\n")
 }
 
 fn read_config_toml(path: &Path) -> Result<AppConfig> {

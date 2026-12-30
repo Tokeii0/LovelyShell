@@ -13,6 +13,7 @@ pub mod statusbar;
 pub mod terminal_view;
 pub mod theme_bridge;
 pub mod titlebar;
+pub mod wallpaper;
 pub mod widgets;
 
 /// Crate identifier.
@@ -31,6 +32,7 @@ pub use model::{
 };
 pub use settings_view::{SettingsAction, SettingsState, SettingsTab, render_settings_modal};
 pub use theme_bridge::{
-    BUILTIN_MONO_FAMILIES, UiTokens, build_font_set, mono_font_for, mono_font_kind_for,
-    rgb_alpha_to_cpui, rgb_to_cpui, rgba_to_cpui, with_alpha,
+    BUILTIN_MONO_FAMILIES, SystemFontEntry, UiTokens, apply_runtime_fonts, build_font_set,
+    build_font_set_for, list_installed_fonts, mono_font_for, mono_font_kind_for,
+    refresh_installed_fonts, rgb_alpha_to_cpui, rgb_to_cpui, rgba_to_cpui, with_alpha,
 };

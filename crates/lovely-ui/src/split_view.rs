@@ -11,7 +11,9 @@ use lovely_term::{
 };
 
 use crate::model::{SplitViewAction, TerminalPaneAction, TerminalPaneMeta};
-use crate::terminal_view::{PanePaintJob, TerminalViewState, render_terminal_pane_slot};
+use crate::terminal_view::{
+    PanePaintJob, TerminalViewState, WallpaperBackdrop, render_terminal_pane_slot,
+};
 use crate::theme_bridge::UiTokens;
 
 /// Interactive thickness (logical px) of each draggable split divider.
@@ -52,6 +54,8 @@ pub struct SplitPaneRenderResult {
 
 /// Recursively render a [`SplitNode`] tree inside CPUI, honoring optional `zoomed_pane`
 /// and emitting splitter drags, pane focus/input/resize actions, and [`PanePaintJob`]s.
+///
+/// For wallpaper-aware rendering, call [`render_split_tree_with_wallpaper`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_split_tree<S>(
     ui: &mut Ui<'_>,
@@ -66,6 +70,46 @@ pub fn render_split_tree<S>(
     palette: &ThemePalette,
     cursor_style: CursorStyle,
     input_blocked: bool,
+) -> SplitPaneRenderResult
+where
+    S: Borrow<TerminalSession>,
+{
+    render_split_tree_with_wallpaper(
+        ui,
+        root,
+        zoomed_pane,
+        broadcast_active,
+        drag_state,
+        metas,
+        sessions,
+        view_states,
+        tokens,
+        palette,
+        cursor_style,
+        input_blocked,
+        None,
+    )
+}
+
+/// Recursively render a [`SplitNode`] tree inside CPUI with an optional shared
+/// [`WallpaperBackdrop`] seamlessly aligned across all split panes, honoring optional
+/// `zoomed_pane` and emitting splitter drags, pane focus/input/resize actions, and
+/// [`PanePaintJob`]s.
+#[allow(clippy::too_many_arguments)]
+pub fn render_split_tree_with_wallpaper<S>(
+    ui: &mut Ui<'_>,
+    root: &SplitNode,
+    zoomed_pane: Option<PaneId>,
+    broadcast_active: bool,
+    drag_state: &mut SplitDragState,
+    metas: &HashMap<PaneId, TerminalPaneMeta>,
+    sessions: &HashMap<PaneId, S>,
+    view_states: &mut HashMap<PaneId, TerminalViewState>,
+    tokens: &UiTokens,
+    palette: &ThemePalette,
+    cursor_style: CursorStyle,
+    input_blocked: bool,
+    wallpaper: Option<&WallpaperBackdrop>,
 ) -> SplitPaneRenderResult
 where
     S: Borrow<TerminalSession>,
@@ -92,6 +136,7 @@ where
             palette,
             cursor_style,
             input_blocked,
+            wallpaper,
             &mut out,
         );
         return out;
@@ -113,6 +158,7 @@ where
         palette,
         cursor_style,
         input_blocked,
+        wallpaper,
         &mut out,
     );
 
@@ -134,6 +180,7 @@ fn render_node_rec<S>(
     palette: &ThemePalette,
     cursor_style: CursorStyle,
     input_blocked: bool,
+    wallpaper: Option<&WallpaperBackdrop>,
     out: &mut SplitPaneRenderResult,
 ) where
     S: Borrow<TerminalSession>,
@@ -153,6 +200,7 @@ fn render_node_rec<S>(
                 palette,
                 cursor_style,
                 input_blocked,
+                wallpaper,
                 out,
             );
         }
@@ -205,6 +253,7 @@ fn render_node_rec<S>(
                             palette,
                             cursor_style,
                             input_blocked,
+                            wallpaper,
                             out,
                         );
                         path.pop();
@@ -250,6 +299,7 @@ fn render_node_rec<S>(
                             palette,
                             cursor_style,
                             input_blocked,
+                            wallpaper,
                             out,
                         );
                         path.pop();
@@ -377,6 +427,7 @@ fn render_leaf_pane<S>(
     palette: &ThemePalette,
     cursor_style: CursorStyle,
     input_blocked: bool,
+    wallpaper: Option<&WallpaperBackdrop>,
     out: &mut SplitPaneRenderResult,
 ) where
     S: Borrow<TerminalSession>,
@@ -424,6 +475,7 @@ fn render_leaf_pane<S>(
                     palette,
                     cursor_style,
                     input_blocked,
+                    wallpaper,
                 );
                 for act in &pane_actions {
                     if let TerminalPaneAction::Focus(id) = act {

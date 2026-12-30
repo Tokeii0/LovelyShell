@@ -10,6 +10,7 @@ anyhow.workspace = true
 chrono.workspace = true
 cpui.workspace = true
 cpui-icons.workspace = true
+cpui-render.workspace = true
 lovely-ai.workspace = true
 lovely-config.workspace = true
 lovely-term.workspace = true

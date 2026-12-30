@@ -1,15 +1,51 @@
 //! Bridge between `lovely-config` themes/fonts and CPUI 0.4.3 `Color`, `Theme`, and `FontSet`.
 
-use cpui::{Color, Font, FontKind, FontSet, FontSpec, FontStack, Theme};
-use lovely_config::{AppConfig, ColorRgb, ColorRgba, ThemePalette};
+use std::cell::RefCell;
 
-/// Built-in switchable monospace font families registered in [`build_font_set`].
+use cpui::{Color, Font, FontKind, FontSet, FontSpec, Theme, Ui};
+use lovely_config::{AppConfig, AppearanceConfig, ColorRgb, ColorRgba, ThemePalette};
+
+/// Common monospace font suggestions displayed as quick presets alongside full system fonts.
 pub const BUILTIN_MONO_FAMILIES: &[&str] = &[
     "Cascadia Mono",
     "Cascadia Code",
     "JetBrains Mono",
     "Consolas",
 ];
+
+/// Installed OS font family metadata returned by [`list_installed_fonts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemFontEntry {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub monospaced: bool,
+}
+
+impl From<&cpui_render::FontFamily> for SystemFontEntry {
+    fn from(family: &cpui_render::FontFamily) -> Self {
+        Self {
+            name: family.name.clone(),
+            aliases: family.aliases.clone(),
+            monospaced: family.monospaced,
+        }
+    }
+}
+
+/// Return the cached list of installed OS font families sorted by name.
+pub fn list_installed_fonts() -> Vec<SystemFontEntry> {
+    cpui_render::installed_fonts()
+        .iter()
+        .map(SystemFontEntry::from)
+        .collect()
+}
+
+/// Re-scan the OS font registry/directories and return the refreshed list.
+pub fn refresh_installed_fonts() -> Vec<SystemFontEntry> {
+    cpui_render::refresh_installed_fonts()
+        .iter()
+        .map(SystemFontEntry::from)
+        .collect()
+}
 
 /// Convert an opaque `lovely_config::ColorRgb` to `cpui::Color`.
 pub fn rgb_to_cpui(c: ColorRgb) -> Color {
@@ -146,6 +182,24 @@ impl UiTokens {
         Self::from_palette(&palette)
     }
 
+    /// Return translucent Win11 frosted surface tokens for full-window wallpaper mode while
+    /// keeping elevated modals/overlays crisp and text contrast high in both dark & light themes.
+    pub fn with_window_wallpaper(&self) -> Self {
+        let (chrome_a, surface_a, panel_a, elevated_a) = if self.is_dark {
+            (0.78, 0.58, 0.76, 0.94)
+        } else {
+            (0.82, 0.64, 0.80, 0.95)
+        };
+        Self {
+            chrome_bg: with_alpha(self.chrome_bg, chrome_a),
+            surface_bg: with_alpha(self.surface_bg, surface_a),
+            panel_bg: with_alpha(self.panel_bg, panel_a),
+            elevated_bg: with_alpha(self.elevated_bg, elevated_a),
+            terminal_bg: with_alpha(self.terminal_bg, surface_a),
+            ..*self
+        }
+    }
+
     /// Build a matching `cpui::Theme` so built-in CPUI inputs, switches, sliders, and scrollbars
     /// blend seamlessly with the active LovelyShell palette.
     pub fn to_cpui_theme(&self) -> Theme {
@@ -209,52 +263,193 @@ impl UiTokens {
     }
 }
 
-/// Build the startup `cpui::FontSet` with Simplified Chinese UI/CJK fallbacks and up to 4
-/// pre-registered switchable monospace stacks (`FontKind::Custom(0..=3)`).
-pub fn build_font_set() -> FontSet {
-    let mut fonts = FontSet::default();
-    fonts.ui = vec![
-        FontSpec::Name("Microsoft YaHei UI".into()),
-        FontSpec::Name("Segoe UI".into()),
-    ];
-    fonts.mono = vec![
-        FontSpec::Name("Cascadia Mono".into()),
-        FontSpec::Name("Cascadia Code".into()),
-        FontSpec::Name("JetBrains Mono".into()),
-        FontSpec::Name("Consolas".into()),
-    ];
-    fonts.cjk_language = Some("zh-CN".into());
-
-    // Register deterministic stacks matching `BUILTIN_MONO_FAMILIES` order (`Custom(0..=3)`).
-    let stacks: [&[&str]; 4] = [
-        &["Cascadia Mono", "Consolas", "Microsoft YaHei UI"],
-        &["Cascadia Code", "Cascadia Mono", "Consolas", "Microsoft YaHei UI"],
-        &["JetBrains Mono", "Cascadia Mono", "Consolas", "Microsoft YaHei UI"],
-        &["Consolas", "Cascadia Mono", "Microsoft YaHei UI"],
-    ];
-    for list in stacks {
-        let specs = list
-            .iter()
-            .map(|name| FontSpec::Name((*name).into()))
-            .collect();
-        fonts.add(FontStack::monospaced(specs));
+fn push_unique_font(list: &mut Vec<FontSpec>, name: &str) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
     }
+    let already = list.iter().any(|spec| match spec {
+        FontSpec::Name(existing) => existing.eq_ignore_ascii_case(trimmed),
+        _ => false,
+    });
+    if !already {
+        list.push(FontSpec::Name(trimmed.to_string()));
+    }
+}
 
+/// Build a `cpui::FontSet` tailored to `appearance`'s configured terminal, CJK fallback, and UI fonts.
+pub fn build_font_set_for(appearance: &AppearanceConfig) -> FontSet {
+    let mut fonts = FontSet::default();
+
+    let mut ui_fonts = Vec::with_capacity(4);
+    push_unique_font(&mut ui_fonts, &appearance.ui_font_family);
+    push_unique_font(&mut ui_fonts, "Microsoft YaHei UI");
+    push_unique_font(&mut ui_fonts, "Segoe UI");
+    fonts.ui = ui_fonts;
+
+    let mut mono_fonts = Vec::with_capacity(6);
+    push_unique_font(&mut mono_fonts, &appearance.font_family);
+    push_unique_font(&mut mono_fonts, &appearance.cjk_font_family);
+    push_unique_font(&mut mono_fonts, "Cascadia Mono");
+    push_unique_font(&mut mono_fonts, "Consolas");
+    push_unique_font(&mut mono_fonts, "Microsoft YaHei UI");
+    fonts.mono = mono_fonts;
+
+    fonts.cjk_language = Some("zh-CN".into());
     fonts
 }
 
-/// Resolve a configured monospace font family name to its registered `FontKind`.
-pub fn mono_font_kind_for(family: &str) -> FontKind {
-    let trimmed = family.trim();
-    for (idx, &known) in BUILTIN_MONO_FAMILIES.iter().enumerate() {
-        if known.eq_ignore_ascii_case(trimmed) {
-            return FontKind::Custom(idx as u8);
+/// Build the default startup `cpui::FontSet` (using [`AppearanceConfig::default`]).
+pub fn build_font_set() -> FontSet {
+    build_font_set_for(&AppearanceConfig::default())
+}
+
+thread_local! {
+    static FONT_SWAP_RENDERER: RefCell<Option<cpui_render::Renderer>> = const { RefCell::new(None) };
+}
+
+/// Hot-reload all active UI, terminal, and CJK fallback fonts on the shared live `FontSystem`.
+///
+/// Returns `true` when the font set loaded cleanly and bumped `ui.font_system().revision()`.
+pub fn apply_runtime_fonts(ui: &Ui<'_>, appearance: &AppearanceConfig) -> bool {
+    let font_set = build_font_set_for(appearance);
+    let font_system = ui.font_system().clone();
+    let before = font_system.revision();
+
+    let swapped = FONT_SWAP_RENDERER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            match cpui_render::Renderer::offscreen(
+                1.0,
+                1.0,
+                1.0,
+                cpui_render::Color::hex(0),
+            ) {
+                Ok(renderer) => *guard = Some(renderer),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to create scratch renderer for runtime font swap");
+                    return false;
+                }
+            }
         }
-    }
+        let Some(renderer) = guard.as_mut() else {
+            return false;
+        };
+        renderer.set_font_system(font_system.clone());
+        match renderer.set_fonts(&font_set) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to apply runtime font set");
+                false
+            }
+        }
+    });
+
+    swapped && ui.font_system().revision() != before
+}
+
+/// Resolve the terminal monospace `FontKind` (always `FontKind::Mono`, driven by `FontSet.mono`).
+pub fn mono_font_kind_for(_family: &str) -> FontKind {
     FontKind::Mono
 }
 
-/// Construct a CPUI `Font` for the given configured monospace family and logical size.
-pub fn mono_font_for(family: &str, size: f32) -> Font {
-    Font::new(mono_font_kind_for(family), size.clamp(8.0, 48.0))
+/// Construct a CPUI monospace `Font` at logical `size` (using the live configured `FontSet.mono`).
+pub fn mono_font_for(_family: &str, size: f32) -> Font {
+    Font::mono(size.clamp(8.0, 48.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::App;
+    use cpui_test::{Harness, Setup};
+    use lovely_config::resolve_theme;
+
+    struct RuntimeFontTestApp {
+        appearance: AppearanceConfig,
+        trigger_swap: bool,
+        swapped: bool,
+        before_rev: u64,
+        after_rev: u64,
+    }
+
+    impl App for RuntimeFontTestApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if self.trigger_swap {
+                self.trigger_swap = false;
+                self.before_rev = ui.font_system().revision();
+                self.swapped = apply_runtime_fonts(ui, &self.appearance);
+                self.after_rev = ui.font_system().revision();
+                ui.request_repaint();
+            }
+            ui.text("字体热更新测试").mono();
+        }
+    }
+
+    #[test]
+    fn build_font_set_for_dedupes_and_orders_priority() {
+        let appearance = AppearanceConfig {
+            font_family: "Consolas".into(),
+            cjk_font_family: "SimSun".into(),
+            ui_font_family: "Microsoft YaHei UI".into(),
+            ..AppearanceConfig::default()
+        };
+        let fs = build_font_set_for(&appearance);
+        assert_eq!(fs.cjk_language.as_deref(), Some("zh-CN"));
+        assert!(matches!(fs.ui.first(), Some(FontSpec::Name(n)) if n == "Microsoft YaHei UI"));
+        assert_eq!(fs.ui.len(), 2);
+        assert!(matches!(fs.mono.first(), Some(FontSpec::Name(n)) if n == "Consolas"));
+        assert!(matches!(fs.mono.get(1), Some(FontSpec::Name(n)) if n == "SimSun"));
+        assert_eq!(fs.mono.len(), 4);
+    }
+
+    #[test]
+    fn installed_fonts_returns_system_families() {
+        let fonts = list_installed_fonts();
+        assert!(!fonts.is_empty());
+        assert!(fonts.iter().any(|f| f.monospaced));
+    }
+
+    #[test]
+    fn window_wallpaper_tokens_apply_translucent_frosted_alphas() {
+        let dark = UiTokens::from_palette(&resolve_theme("mist-dusk")).with_window_wallpaper();
+        assert!(dark.chrome_bg.a < 0.85 && dark.chrome_bg.a > 0.70);
+        assert!(dark.surface_bg.a < 0.65 && dark.surface_bg.a > 0.50);
+        assert!(dark.elevated_bg.a > 0.90);
+
+        let light = UiTokens::from_palette(&resolve_theme("mist-frost")).with_window_wallpaper();
+        assert!(light.chrome_bg.a < 0.88 && light.chrome_bg.a > 0.75);
+        assert!(light.surface_bg.a < 0.70 && light.surface_bg.a > 0.55);
+        assert!(light.elevated_bg.a > 0.90);
+    }
+
+    #[test]
+    fn apply_runtime_fonts_bumps_revision_without_refcell_panic() {
+        let appearance = AppearanceConfig {
+            font_family: "Consolas".into(),
+            cjk_font_family: "Microsoft YaHei UI".into(),
+            ui_font_family: "Segoe UI".into(),
+            ..AppearanceConfig::default()
+        };
+        let app = RuntimeFontTestApp {
+            appearance,
+            trigger_swap: true,
+            swapped: false,
+            before_rev: 0,
+            after_rev: 0,
+        };
+        let setup = Setup::new()
+            .size(400, 200)
+            .fonts(build_font_set())
+            .motion(false);
+        let mut h = Harness::with(setup, app);
+        h.frame();
+        assert!(h.app.swapped, "apply_runtime_fonts must succeed");
+        assert!(
+            h.app.after_rev > h.app.before_rev,
+            "FontSystem revision must increment ({} -> {})",
+            h.app.before_rev,
+            h.app.after_rev
+        );
+    }
 }

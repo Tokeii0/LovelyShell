@@ -57,6 +57,14 @@ fn default_padding_y() -> f32 {
     8.0
 }
 
+fn default_wallpaper_opacity() -> f32 {
+    0.34
+}
+
+fn default_wallpaper_blur() -> f32 {
+    0.0
+}
+
 fn default_scrollback_lines() -> usize {
     10_000
 }
@@ -171,6 +179,84 @@ impl CursorStyle {
     }
 }
 
+/// Wallpaper rendering scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperScope {
+    #[default]
+    Window,
+    Terminal,
+}
+
+impl WallpaperScope {
+    pub const ALL: &'static [Self] = &[Self::Window, Self::Terminal];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Window => "整窗",
+            Self::Terminal => "仅终端",
+        }
+    }
+}
+
+/// Wallpaper image scaling/fit mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperFit {
+    #[default]
+    Cover,
+    Contain,
+    Stretch,
+    Tile,
+}
+
+impl WallpaperFit {
+    pub const ALL: &'static [Self] = &[Self::Cover, Self::Contain, Self::Stretch, Self::Tile];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cover => "填充",
+            Self::Contain => "适应",
+            Self::Stretch => "拉伸",
+            Self::Tile => "平铺",
+        }
+    }
+}
+
+/// Custom software wallpaper settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperConfig {
+    pub path: Option<String>,
+    pub scope: WallpaperScope,
+    pub fit: WallpaperFit,
+    #[serde(default = "default_wallpaper_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_wallpaper_blur")]
+    pub blur: f32,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            scope: WallpaperScope::Window,
+            fit: WallpaperFit::Cover,
+            opacity: default_wallpaper_opacity(),
+            blur: default_wallpaper_blur(),
+        }
+    }
+}
+
+impl WallpaperConfig {
+    /// True when a non-empty wallpaper image path is configured.
+    pub fn is_active(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+    }
+}
+
 /// Visual appearance configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -200,6 +286,8 @@ pub struct AppearanceConfig {
     pub padding_x: f32,
     #[serde(default = "default_padding_y")]
     pub padding_y: f32,
+    #[serde(default)]
+    pub wallpaper: WallpaperConfig,
 }
 
 impl Default for AppearanceConfig {
@@ -218,6 +306,7 @@ impl Default for AppearanceConfig {
             inactive_pane_dim: default_inactive_pane_dim(),
             padding_x: default_padding_x(),
             padding_y: default_padding_y(),
+            wallpaper: WallpaperConfig::default(),
         }
     }
 }
@@ -873,6 +962,35 @@ impl AppConfig {
             clamp_finite(self.appearance.padding_x, default_padding_x(), 0.0, 40.0);
         self.appearance.padding_y =
             clamp_finite(self.appearance.padding_y, default_padding_y(), 0.0, 40.0);
+        if self.appearance.font_family.trim().is_empty() {
+            self.appearance.font_family = default_font_family();
+        }
+        if self.appearance.cjk_font_family.trim().is_empty() {
+            self.appearance.cjk_font_family = default_cjk_font_family();
+        }
+        if self.appearance.ui_font_family.trim().is_empty() {
+            self.appearance.ui_font_family = default_ui_font_family();
+        }
+        self.appearance.wallpaper.path = self
+            .appearance
+            .wallpaper
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(ToString::to_string);
+        self.appearance.wallpaper.opacity = clamp_finite(
+            self.appearance.wallpaper.opacity,
+            default_wallpaper_opacity(),
+            0.05,
+            1.0,
+        );
+        self.appearance.wallpaper.blur = clamp_finite(
+            self.appearance.wallpaper.blur,
+            default_wallpaper_blur(),
+            0.0,
+            24.0,
+        );
 
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(500, 200_000);
 

@@ -1,19 +1,25 @@
 //! Headless `cpui-test` render & interaction tests for `terminal_view` and `split_view`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cpui::{App, Frame, Key, Rect, Shortcut, Ui};
 use cpui_test::{Harness, Setup};
-use lovely_config::{AppConfig, CursorStyle, ThemePalette, default_log_highlight_rules};
+use lovely_config::{
+    AppConfig, AppearanceConfig, CursorStyle, ThemePalette, default_log_highlight_rules,
+};
 use lovely_term::{
     PaneId, SessionOptions, SplitAxis, SplitNode, TerminalSession,
 };
 use lovely_ui::model::{SplitViewAction, TerminalPaneAction, TerminalPaneMeta};
-use lovely_ui::split_view::{SplitDragState, render_split_tree};
-use lovely_ui::terminal_view::{
-    PanePaintJob, TerminalViewState, paint_terminal_pane, render_terminal_pane_slot,
+use lovely_ui::split_view::{
+    SplitDragState, render_split_tree, render_split_tree_with_wallpaper,
 };
-use lovely_ui::theme_bridge::{UiTokens, build_font_set};
+use lovely_ui::terminal_view::{
+    PanePaintJob, TerminalViewState, WallpaperBackdrop, paint_terminal_pane,
+    render_terminal_pane_slot,
+};
+use lovely_ui::theme_bridge::{UiTokens, apply_runtime_fonts, build_font_set};
 
 fn make_meta(pane_id: PaneId, tag: u32, focused: bool) -> TerminalPaneMeta {
     TerminalPaneMeta {
@@ -45,11 +51,19 @@ struct SinglePaneApp {
     paint_job: Option<PanePaintJob>,
     actions: Vec<TerminalPaneAction>,
     input_blocked: bool,
+    wallpaper: Option<WallpaperBackdrop>,
+    pending_font_swap: Option<AppearanceConfig>,
+    last_font_swap_ok: Option<bool>,
 }
 
 impl App for SinglePaneApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.set_theme(self.tokens.to_cpui_theme());
+        if let Some(appearance) = self.pending_font_swap.take() {
+            let ok = apply_runtime_fonts(ui, &appearance);
+            self.last_font_swap_ok = Some(ok);
+            self.meta.font_family = appearance.font_family;
+        }
         let (acts, job) = render_terminal_pane_slot(
             ui,
             &self.meta,
@@ -59,6 +73,7 @@ impl App for SinglePaneApp {
             &self.palette,
             CursorStyle::Bar,
             self.input_blocked,
+            self.wallpaper.as_ref(),
         );
         for act in &acts {
             match act {
@@ -136,6 +151,9 @@ fn cpui_test_single_terminal_pane_renders_truecolor_cjk_box_osc133_highlight_sea
         paint_job: None,
         actions: Vec::new(),
         input_blocked: false,
+        wallpaper: None,
+        pending_font_swap: None,
+        last_font_swap_ok: None,
     };
 
     let setup = Setup::new()
@@ -198,25 +216,44 @@ struct SplitTreeApp {
     palette: ThemePalette,
     paint_jobs: HashMap<u32, PanePaintJob>,
     split_actions: Vec<SplitViewAction>,
+    wallpaper: Option<WallpaperBackdrop>,
 }
 
 impl App for SplitTreeApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.set_theme(self.tokens.to_cpui_theme());
-        let res = render_split_tree(
-            ui,
-            &self.root,
-            self.zoomed_pane,
-            self.broadcast_active,
-            &mut self.drag_state,
-            &self.metas,
-            &self.sessions,
-            &mut self.view_states,
-            &self.tokens,
-            &self.palette,
-            CursorStyle::Bar,
-            false,
-        );
+        let res = if self.wallpaper.is_some() {
+            render_split_tree_with_wallpaper(
+                ui,
+                &self.root,
+                self.zoomed_pane,
+                self.broadcast_active,
+                &mut self.drag_state,
+                &self.metas,
+                &self.sessions,
+                &mut self.view_states,
+                &self.tokens,
+                &self.palette,
+                CursorStyle::Bar,
+                false,
+                self.wallpaper.as_ref(),
+            )
+        } else {
+            render_split_tree(
+                ui,
+                &self.root,
+                self.zoomed_pane,
+                self.broadcast_active,
+                &mut self.drag_state,
+                &self.metas,
+                &self.sessions,
+                &mut self.view_states,
+                &self.tokens,
+                &self.palette,
+                CursorStyle::Bar,
+                false,
+            )
+        };
         for act in &res.actions {
             if let SplitViewAction::DragSplitter { path, ratio } = act {
                 self.root.set_ratio(path, *ratio);
@@ -291,6 +328,7 @@ fn cpui_test_recursive_split_layout_and_splitter_drag() {
         palette,
         paint_jobs: HashMap::new(),
         split_actions: Vec::new(),
+        wallpaper: None,
     };
 
     let setup = Setup::new()
@@ -356,6 +394,9 @@ fn cpui_test_gutter_click_ctrl_click_link_sgr_mouse_and_light_theme() {
         paint_job: None,
         actions: Vec::new(),
         input_blocked: false,
+        wallpaper: None,
+        pending_font_swap: None,
+        last_font_swap_ok: None,
     };
 
     let setup = Setup::new()
@@ -435,5 +476,275 @@ fn cpui_test_gutter_click_ctrl_click_link_sgr_mouse_and_light_theme() {
     assert!(h.app.state.mouse_button_down.is_none());
 
     // 6. Verify light theme (薄雾晨霜) painted clean non-empty pixels.
+    assert!(!h.snapshot().pixels.is_empty());
+}
+
+fn make_gradient_wallpaper(
+    width_px: u32,
+    height_px: u32,
+    origin_logical: (f32, f32),
+    scale: f32,
+    tint: cpui::Color,
+    revision: u64,
+) -> WallpaperBackdrop {
+    let mut rgba = vec![0u8; (width_px as usize) * (height_px as usize) * 4];
+    for y in 0..height_px {
+        let fy = y as f32 / height_px.max(1) as f32;
+        for x in 0..width_px {
+            let fx = x as f32 / width_px.max(1) as f32;
+            let idx = ((y as usize) * (width_px as usize) + (x as usize)) * 4;
+            rgba[idx] = (20.0 + fx * 220.0).round() as u8;
+            rgba[idx + 1] = (30.0 + fy * 190.0).round() as u8;
+            rgba[idx + 2] = (230.0 - fx * 190.0).round() as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    WallpaperBackdrop {
+        rgba: Arc::from(rgba),
+        width_px,
+        height_px,
+        origin_logical,
+        scale,
+        tint,
+        revision,
+    }
+}
+
+fn pixel_rgb(pixels: &[u32], width: usize, x: usize, y: usize) -> (u8, u8, u8) {
+    let p = pixels[y * width + x];
+    (((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8)
+}
+
+#[test]
+fn cpui_test_live_runtime_font_swap_syncs_terminal_view_state() {
+    let cfg = AppConfig::default();
+    let palette = cfg.theme();
+    let tokens = UiTokens::from_palette(&palette);
+
+    let pane_id = PaneId::new();
+    let session = TerminalSession::new_headless(80, 24);
+    session.feed_bytes(b"Live Font Sync Test 0123456789 \xe4\xb8\xad\xe6\x96\x87\xe5\xad\x97\xe4\xbd\x93\r\n");
+
+    let app = SinglePaneApp {
+        meta: make_meta(pane_id, 91, true),
+        session,
+        state: TerminalViewState::new(),
+        tokens,
+        palette,
+        paint_job: None,
+        actions: Vec::new(),
+        input_blocked: false,
+        wallpaper: None,
+        pending_font_swap: None,
+        last_font_swap_ok: None,
+    };
+
+    let setup = Setup::new()
+        .size(840, 480)
+        .theme(tokens.to_cpui_theme())
+        .fonts(build_font_set())
+        .motion(false);
+    let mut h = Harness::with(setup, app);
+    h.frame();
+    h.frame();
+
+    let settled_font_rev = h.app.state.last_font_revision;
+    let settled_local_rev = h.app.state.local_revision;
+
+    // Idle frame must not spuriously bump local revision.
+    h.frame();
+    assert_eq!(h.app.state.last_font_revision, settled_font_rev);
+    assert_eq!(h.app.state.local_revision, settled_local_rev);
+
+    // Hot-swap system fonts at runtime via `apply_runtime_fonts`.
+    h.app.pending_font_swap = Some(AppearanceConfig {
+        font_family: "Consolas".into(),
+        cjk_font_family: "Microsoft YaHei UI".into(),
+        ui_font_family: "Segoe UI".into(),
+        ..AppearanceConfig::default()
+    });
+    h.frame();
+
+    assert_eq!(h.app.last_font_swap_ok, Some(true));
+    assert!(
+        h.app.state.last_font_revision > settled_font_rev,
+        "expected last_font_revision to advance ({} -> {})",
+        settled_font_rev,
+        h.app.state.last_font_revision
+    );
+    assert!(
+        h.app.state.local_revision > settled_local_rev,
+        "expected local_revision to bump on font revision sync"
+    );
+    assert!(h.app.state.cell_w >= 4.0);
+    assert!(h.app.state.cell_h >= 8.0);
+    assert!(!h.snapshot().pixels.is_empty());
+}
+
+#[test]
+fn cpui_test_wallpaper_backdrop_seamless_across_split_panes_and_preserves_ansi_bg_and_gutter() {
+    let cfg = AppConfig::default();
+    let palette = cfg.theme();
+    let tokens = UiTokens::from_palette(&palette).with_window_wallpaper();
+
+    let p1 = PaneId::new();
+    let p2 = PaneId::new();
+    let mut root = SplitNode::leaf(p1);
+    assert!(root.split_pane(p1, SplitAxis::Horizontal, p2));
+
+    let mut metas = HashMap::new();
+    metas.insert(p1, make_meta(p1, 201, true));
+    metas.insert(p2, make_meta(p2, 202, false));
+
+    let mut sessions = HashMap::new();
+    let s1 = TerminalSession::new_headless(60, 24);
+    // Row 0: OSC 133 prompt + command; Row 1: bright green explicit TrueColor ANSI bg block;
+    // Row 2: failed OSC 133 command; remaining rows stay blank default-bg cells.
+    s1.feed_bytes(
+        concat!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo ok\r\n",
+            "\x1b]133;C\x07\x1b[48;2;0;230;40m\x1b[38;2;0;0;0m   ANSI GREEN BG   \x1b[0m\r\n",
+            "\x1b]133;D;0\x07",
+            "\x1b]133;A\x07$ \x1b]133;B\x07false\r\n",
+            "\x1b]133;C\x07ERR\r\n",
+            "\x1b]133;D;1\x07"
+        )
+        .as_bytes(),
+    );
+    let s2 = TerminalSession::new_headless(60, 24);
+    s2.feed_bytes(b"Right pane default background text\r\n");
+    sessions.insert(p1, s1);
+    sessions.insert(p2, s2);
+
+    let width = 1000u32;
+    let height = 600u32;
+    let wp = make_gradient_wallpaper(
+        width,
+        height,
+        (0.0, 0.0),
+        1.0,
+        tokens.terminal_bg.alpha(0.32),
+        1,
+    );
+
+    let app = SplitTreeApp {
+        root,
+        zoomed_pane: None,
+        broadcast_active: false,
+        drag_state: SplitDragState::new(),
+        metas,
+        sessions,
+        view_states: HashMap::new(),
+        tokens,
+        palette,
+        paint_jobs: HashMap::new(),
+        split_actions: Vec::new(),
+        wallpaper: Some(wp),
+    };
+
+    let setup = Setup::new()
+        .size(width, height)
+        .theme(tokens.to_cpui_theme())
+        .fonts(build_font_set())
+        .motion(false);
+    let mut h = Harness::with(setup, app);
+    h.frame();
+    h.frame();
+
+    assert_eq!(h.app.paint_jobs.len(), 2);
+    let left_job = h.app.paint_jobs.get(&201).expect("left pane job");
+    assert!(
+        left_job.snapshot.gutter_marks.len() >= 2,
+        "expected OSC 133 gutter marks preserved alongside wallpaper"
+    );
+    assert!(left_job.wallpaper.is_some());
+
+    let snap_pixels = h.snapshot().pixels.clone();
+    let w = width as usize;
+
+    // 1. Sample horizontal band across empty default-bg rows inside left pane (x=60..420, y=380):
+    //    Wallpaper gradient must be non-uniform (red increases left->right, blue decreases).
+    let left_a = pixel_rgb(&snap_pixels, w, 60, 380);
+    let left_b = pixel_rgb(&snap_pixels, w, 420, 380);
+    assert_ne!(
+        left_a, left_b,
+        "expected non-uniform wallpaper gradient behind default cells in left pane"
+    );
+    assert!(
+        left_b.0 > left_a.0 + 30 && left_a.2 > left_b.2 + 25,
+        "expected left-to-right gradient progression in left pane, got {left_a:?} -> {left_b:?}"
+    );
+
+    // 2. Sample inside right pane (x=560..920, y=380): must continue the seamless gradient
+    //    with higher red / lower blue than left pane (proving global origin alignment).
+    let right_a = pixel_rgb(&snap_pixels, w, 560, 380);
+    let right_b = pixel_rgb(&snap_pixels, w, 920, 380);
+    assert_ne!(
+        right_a, right_b,
+        "expected non-uniform wallpaper gradient behind default cells in right pane"
+    );
+    assert!(
+        right_b.0 > right_a.0 + 30 && right_a.0 > left_a.0 + 50,
+        "expected seamless right-pane wallpaper continuation: left={left_a:?}, right={right_a:?}->{right_b:?}"
+    );
+
+    // 3. Explicit TrueColor green ANSI bg on row 1 of left pane must remain vivid green,
+    //    not washed out by default-bg transparency.
+    let left_state = h.app.view_states.get(&p1).expect("left pane view state");
+    let ansi_row_y = (h.app.metas[&p1].padding_y + left_state.cell_h * 1.5).round() as usize;
+    let ansi_col_x =
+        (h.app.metas[&p1].padding_x + 18.0 + left_state.cell_w * 1.5).round() as usize;
+    let ansi_px = pixel_rgb(&snap_pixels, w, ansi_col_x, ansi_row_y);
+    assert!(
+        ansi_px.1 > 190 && ansi_px.0 < 40 && ansi_px.2 < 80,
+        "expected vivid ANSI green bg cell at ({ansi_col_x},{ansi_row_y}), got {ansi_px:?}"
+    );
+
+    // 4. Updating `WallpaperBackdrop` with a new `revision` repaints both panes immediately.
+    let solid_violet = [160u8, 40, 220, 255].repeat((width * height) as usize);
+    h.app.wallpaper = Some(WallpaperBackdrop {
+        rgba: Arc::from(solid_violet),
+        width_px: width,
+        height_px: height,
+        origin_logical: (0.0, 0.0),
+        scale: 1.0,
+        tint: tokens.terminal_bg.alpha(0.25),
+        revision: 2,
+    });
+    h.frame();
+    let updated_left = pixel_rgb(&h.snapshot().pixels, w, 60, 380);
+    assert_ne!(
+        updated_left, left_a,
+        "expected revision bump to repaint wallpaper immediately"
+    );
+    assert!(
+        updated_left.0 > 90 && updated_left.2 > 130,
+        "expected violet wallpaper pixels after revision=2, got {updated_left:?}"
+    );
+
+    // 5. Offset `origin_logical` & scale-mismatch fallback (`pixels_scaled`) render safely
+    //    with opaque theme fallback outside the wallpaper bounds.
+    h.app.wallpaper = Some(make_gradient_wallpaper(
+        400,
+        300,
+        (120.0, 80.0),
+        1.5,
+        tokens.terminal_bg.alpha(0.25),
+        3,
+    ));
+    h.frame();
+    assert!(!h.snapshot().pixels.is_empty());
+
+    // 6. Degenerate / truncated RGBA wallpaper must never panic and falls back safely.
+    h.app.wallpaper = Some(WallpaperBackdrop {
+        rgba: Arc::from(vec![255u8; 12]),
+        width_px: width,
+        height_px: height,
+        origin_logical: (0.0, 0.0),
+        scale: 1.0,
+        tint: tokens.terminal_bg.alpha(0.25),
+        revision: 4,
+    });
+    h.frame();
     assert!(!h.snapshot().pixels.is_empty());
 }

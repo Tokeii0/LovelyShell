@@ -24,7 +24,8 @@ lovely-win = { path = "crates/lovely-win" }
 lovely-ui = { path = "crates/lovely-ui" }
 
 # CPUI 0.4.3 ecosystem
-cpui = { version = "0.4.3", features = ["png"] }
+cpui = { version = "0.4.3", features = ["png", "jpeg", "webp"] }
+cpui-render = "0.4.3"
 cpui-desktop = "0.4.3"
 cpui-notify = "0.4.3"
 cpui-icons = "0.4.3"

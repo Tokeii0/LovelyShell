@@ -3,9 +3,11 @@ use std::path::Path;
 use cpui::{Bitmap, ClipboardImage, FontSet, Key, KeyCode, Mods, Shortcut, Snapshot};
 use cpui_test::{Harness, Role, Setup};
 use lovely_ai::InlineAiMode;
-use lovely_config::AppConfig;
+use lovely_config::{AppConfig, WallpaperFit, WallpaperScope};
 use lovely_ui::app::LovelyApp;
-use lovely_ui::{SettingsTab, SidebarSection, UiTokens, build_font_set};
+use lovely_ui::settings_view::FontSlot;
+use lovely_ui::wallpaper::WallpaperImage;
+use lovely_ui::{SettingsTab, SidebarSection, UiTokens, build_font_set_for};
 
 fn save_snapshot_png(snap: &Snapshot, path: impl AsRef<Path>) -> std::io::Result<()> {
     let rgba: Vec<u8> = snap
@@ -28,15 +30,74 @@ fn make_demo_harness(theme_id: &str) -> Harness<LovelyApp> {
     let mut cfg = AppConfig::default();
     cfg.appearance.theme_id = theme_id.to_string();
     let tokens = UiTokens::from_config(&cfg);
+    let fonts = build_font_set_for(&cfg.appearance);
     let app = LovelyApp::new_demo_headless(cfg);
     let setup = Setup::new()
         .size(1240, 800)
         .theme(tokens.to_cpui_theme())
-        .fonts(build_font_set())
+        .fonts(fonts)
         .motion(false);
     let mut h = Harness::with(setup, app);
     h.frame();
     h
+}
+
+/// Generate a tasteful scenic alpine-dusk gradient & mountain silhouette wallpaper (`640×400` RGBA)
+/// for deterministic headless visual verification without external image files.
+fn make_scenic_wallpaper(w: u32, h: u32) -> WallpaperImage {
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let wf = w as f32;
+    let hf = h as f32;
+
+    for y in 0..h {
+        let ny = y as f32 / hf;
+        for x in 0..w {
+            let nx = x as f32 / wf;
+
+            // Smooth continuous twilight sky gradient (deep indigo -> slate blue -> warm dusk horizon)
+            let smooth = ny * ny * (3.0 - 2.0 * ny);
+            let dusk_band = (-(ny - 0.56).powi(2) / 0.045).exp();
+            let mut r = 22.0 + (78.0 - 22.0) * smooth + dusk_band * 96.0
+                + 18.0 * (nx * std::f32::consts::PI).sin() * (1.0 - smooth);
+            let mut g = 32.0 + (98.0 - 32.0) * smooth + dusk_band * 56.0
+                + 24.0 * (nx * 1.4).sin().abs() * (1.0 - smooth * 0.5);
+            let mut b = 72.0 + (152.0 - 72.0) * (1.0 - (ny - 0.42).abs().min(1.0))
+                + 22.0 * (1.0 - nx);
+
+            // Warm sun/moon halo off-center right
+            let dx = (nx - 0.72) * (wf / hf);
+            let dy = ny - 0.36;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let glow = (1.0 - (dist / 0.34).min(1.0)).powi(2);
+            r += glow * 92.0;
+            g += glow * 64.0;
+            b += glow * 44.0;
+
+            // Layered distant mountain ridges for crisp geometric wallpaper structure
+            let ridge1 = 0.60 + 0.08 * (nx * 5.2 + 0.6).sin() + 0.04 * (nx * 11.3).cos();
+            let ridge2 = 0.72 + 0.07 * (nx * 4.1 + 2.1).cos() + 0.03 * (nx * 9.7).sin();
+            if ny > ridge1 {
+                let k = 0.55;
+                r = r * k + 34.0 * (1.0 - k);
+                g = g * k + 46.0 * (1.0 - k);
+                b = b * k + 74.0 * (1.0 - k);
+            }
+            if ny > ridge2 {
+                let k = 0.35;
+                r = r * k + 18.0 * (1.0 - k);
+                g = g * k + 24.0 * (1.0 - k);
+                b = b * k + 40.0 * (1.0 - k);
+            }
+
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    WallpaperImage::from_rgba(w, h, rgba).expect("valid scenic wallpaper")
 }
 
 fn distinct_color_count(snap: &Snapshot) -> usize {
@@ -45,6 +106,10 @@ fn distinct_color_count(snap: &Snapshot) -> usize {
         set.insert(px);
     }
     set.len()
+}
+
+fn pixel_at(snap: &Snapshot, x: u32, y: u32) -> u32 {
+    snap.pixels[(y as usize) * (snap.width as usize) + (x as usize)]
 }
 
 #[test]
@@ -61,6 +126,137 @@ fn full_app_renders_dark_and_light_themes_cleanly() {
     h.frame();
     assert!(distinct_color_count(h.snapshot()) > 15);
     assert_ne!(dark_snap, h.snapshot().pixels);
+}
+
+#[test]
+fn clicking_theme_swatch_preview_canvas_switches_theme_immediately() {
+    let mut h = make_demo_harness("mist-dusk");
+    let before_pixels = h.snapshot().pixels.clone();
+
+    h.app.open_settings(SettingsTab::Appearance);
+    h.frame();
+
+    // Locate the `薄雾晨霜` theme card label and click directly inside its 36px preview canvas
+    // right above the label (24px above the label's top edge).
+    let frost_label = h.get(Role::Label, "薄雾晨霜");
+    let frost_preview_pt = (frost_label.center().0, frost_label.rect().y - 20.0);
+    h.click_at(frost_preview_pt);
+    assert_eq!(h.app.config().appearance.theme_id, "mist-frost");
+    h.frame();
+
+    // Now click directly inside the 36px preview canvas of `Tokyo Night`.
+    let tokyo_label = h.get(Role::Label, "Tokyo Night");
+    let tokyo_preview_pt = (tokyo_label.center().0, tokyo_label.rect().y - 20.0);
+    h.click_at(tokyo_preview_pt);
+    assert_eq!(h.app.config().appearance.theme_id, "tokyo-night");
+
+    // Close Settings and verify the live app pixels reflect the new Tokyo Night palette.
+    h.key(Key::Escape);
+    assert!(!h.app.is_settings_open());
+    h.frame();
+    assert_ne!(before_pixels, h.snapshot().pixels);
+}
+
+#[test]
+fn live_arbitrary_system_font_change_bumps_font_revision() {
+    let mut h = make_demo_harness("mist-dusk");
+    let rev_before = h.app.last_font_revision();
+
+    h.app.set_fonts("Consolas", "SimSun", "Segoe UI");
+    h.frame();
+
+    let rev_after = h.app.last_font_revision();
+    assert!(
+        rev_after > rev_before,
+        "expected FontSystem revision to bump ({rev_before} -> {rev_after})"
+    );
+    assert_eq!(h.app.config().appearance.font_family, "Consolas");
+    assert_eq!(h.app.config().appearance.cjk_font_family, "SimSun");
+    assert_eq!(h.app.config().appearance.ui_font_family, "Segoe UI");
+    assert!(distinct_color_count(h.snapshot()) > 15);
+}
+
+#[test]
+fn wallpaper_window_and_terminal_scopes_render_and_keep_chrome_clickable() {
+    let mut h = make_demo_harness("mist-dusk");
+    let solid_pixels = h.snapshot().pixels.clone();
+    let solid_sidebar_px = pixel_at(h.snapshot(), 80, 500);
+
+    // 1. Full-window wallpaper (`整窗`) in dark mode
+    h.app
+        .set_demo_wallpaper("alpine-dusk.png", make_scenic_wallpaper(640, 400));
+    h.app.update_wallpaper_config(|wp| {
+        wp.scope = WallpaperScope::Window;
+        wp.fit = WallpaperFit::Cover;
+        wp.opacity = 0.55;
+        wp.blur = 0.0;
+    });
+    h.frame();
+    let window_wp_pixels = h.snapshot().pixels.clone();
+    assert_ne!(solid_pixels, window_wp_pixels);
+    // Frosted sidebar over full-window wallpaper must blend with the wallpaper color!
+    assert_ne!(solid_sidebar_px, pixel_at(h.snapshot(), 80, 500));
+
+    // Verify BOTH titlebar and sidebar `新建标签` buttons remain clickable over the root wallpaper stack.
+    let before_tabs = h.app.tab_count();
+    let new_tab_btns: Vec<_> = h
+        .all(Role::Button)
+        .into_iter()
+        .filter(|el| el.name() == Some("新建标签"))
+        .collect();
+    assert_eq!(new_tab_btns.len(), 2);
+    let titlebar_plus = new_tab_btns
+        .iter()
+        .min_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+        .expect("titlebar new tab button");
+    h.click_at(titlebar_plus.center());
+    assert_eq!(h.app.tab_count(), before_tabs + 1);
+    let sidebar_plus = new_tab_btns
+        .iter()
+        .max_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+        .expect("sidebar new tab button");
+    h.click_at(sidebar_plus.center());
+    assert_eq!(h.app.tab_count(), before_tabs + 2);
+
+    // 2. Full-window wallpaper in light mode (`薄雾晨霜`)
+    h.app.set_theme("mist-frost");
+    h.frame();
+    assert_ne!(window_wp_pixels, h.snapshot().pixels);
+
+    // 3. Terminal-only wallpaper (`仅终端`) with blur: sidebar reverts to solid theme chrome
+    // while terminal pane continues showing the blurred wallpaper!
+    h.app.set_theme("mist-dusk");
+    h.app.update_wallpaper_config(|wp| {
+        wp.scope = WallpaperScope::Terminal;
+        wp.opacity = 0.50;
+        wp.blur = 10.0;
+    });
+    h.frame();
+    // Run one additional frame so `last_viewport_rect` is settled cleanly.
+    h.frame();
+    assert_eq!(
+        solid_sidebar_px,
+        pixel_at(h.snapshot(), 80, 500),
+        "terminal-only wallpaper must keep left sidebar solid opaque"
+    );
+    assert_ne!(
+        pixel_at(&Snapshot { pixels: solid_pixels, width: 1240, height: 800 }, 520, 460),
+        pixel_at(h.snapshot(), 520, 460),
+        "terminal viewport should display blurred wallpaper"
+    );
+
+    // 4. Changing `可见度` (opacity) in Terminal-only scope must invalidate `WALLPAPER_VIEWPORT_TAG`
+    // and visibly update the 4px viewport padding ring (x=254 sits right inside the 4px viewport pad).
+    let pad_px_50 = pixel_at(h.snapshot(), 254, 460);
+    h.app.update_wallpaper_config(|wp| {
+        wp.opacity = 0.90;
+    });
+    h.frame();
+    let pad_px_90 = pixel_at(h.snapshot(), 254, 460);
+    assert_ne!(
+        pad_px_50, pad_px_90,
+        "terminal-only wallpaper opacity change must re-paint viewport padding ring"
+    );
 }
 
 #[test]
@@ -258,4 +454,73 @@ fn export_visual_screenshots_when_requested() {
     h.app.open_gutter_menu_for_active();
     h.frame();
     save_snapshot_png(h.snapshot(), out.join("08_gutter_menu.png")).expect("save 08");
+    h.key(Key::Escape);
+
+    // 09: Live switched to Tokyo Night by clicking the 36px preview canvas inside Settings!
+    h.app.open_settings(SettingsTab::Appearance);
+    h.frame();
+    let tokyo_label = h.get(Role::Label, "Tokyo Night");
+    h.click_at((tokyo_label.center().0, tokyo_label.rect().y - 20.0));
+    h.key(Key::Escape);
+    h.frame();
+    save_snapshot_png(h.snapshot(), out.join("09_theme_switched_tokyo.png")).expect("save 09");
+
+    // 10: Settings 外观 showing configured wallpaper preview + expanded searchable system font picker
+    h.app.set_theme("mist-dusk");
+    h.app
+        .set_demo_wallpaper("alpine-dusk.png", make_scenic_wallpaper(640, 400));
+    h.app.update_wallpaper_config(|wp| {
+        wp.scope = WallpaperScope::Window;
+        wp.fit = WallpaperFit::Cover;
+        wp.opacity = 0.45;
+        wp.blur = 4.0;
+    });
+    h.app.open_settings_font_picker(FontSlot::Terminal);
+    // Two frames let `scroll_into_view` settle on the newly opened picker without scrolling
+    // its inner font list; then nudge outer scroll upward at the top of the right pane so the
+    // full `壁纸` header, 120×68 thumbnail card, controls, and top of the font picker fit cleanly.
+    h.frame();
+    h.frame();
+    h.scroll_at((720.0, 145.0), 0.0, -138.0);
+    h.frame();
+    save_snapshot_png(
+        h.snapshot(),
+        out.join("10_settings_fonts_and_wallpaper.png"),
+    )
+    .expect("save 10");
+    h.key(Key::Escape);
+    h.key(Key::Escape);
+
+    // 11: Full-window wallpaper + dark theme (`薄雾暮色`)
+    h.app.update_wallpaper_config(|wp| {
+        wp.scope = WallpaperScope::Window;
+        wp.fit = WallpaperFit::Cover;
+        wp.opacity = 0.48;
+        wp.blur = 2.0;
+    });
+    h.frame();
+    save_snapshot_png(h.snapshot(), out.join("11_wallpaper_window_dark.png")).expect("save 11");
+
+    // 12: Full-window wallpaper + light theme (`薄雾晨霜`)
+    h.app.set_theme("mist-frost");
+    h.app.update_wallpaper_config(|wp| {
+        wp.scope = WallpaperScope::Window;
+        wp.fit = WallpaperFit::Cover;
+        wp.opacity = 0.44;
+        wp.blur = 2.0;
+    });
+    h.frame();
+    save_snapshot_png(h.snapshot(), out.join("12_wallpaper_window_light.png")).expect("save 12");
+
+    // 13: Terminal-only wallpaper + soft blur + solid dark chrome/sidebar
+    h.app.set_theme("mist-dusk");
+    h.app.update_wallpaper_config(|wp| {
+        wp.scope = WallpaperScope::Terminal;
+        wp.fit = WallpaperFit::Cover;
+        wp.opacity = 0.52;
+        wp.blur = 10.0;
+    });
+    h.frame();
+    h.frame();
+    save_snapshot_png(h.snapshot(), out.join("13_wallpaper_terminal_blur.png")).expect("save 13");
 }

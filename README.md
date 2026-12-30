@@ -10,7 +10,8 @@
 - **零侵入 OSC 133 / OSC 7 集成**：按配置独立开关，通过 `%TEMP%\lovelyshell-init\v1\` 临时脚本注入（不修改 `$PROFILE` / `.bashrc` / `.zshrc`），提供命令槽状态圆点、上/下命令跳转、复制输出、失败诊断与长命令后台通知；自动发现 PowerShell 7 / Windows PowerShell / CMD / WSL2 / Git Bash / NuShell。
 - **实时正则搜索、日志高亮与智能链接**：支持正则/大小写搜索高亮、可自定义日志高亮规则（全屏 TUI 自动暂停）、`Ctrl+Click` 打开 URL / Windows 与 WSL 文件路径（支持 `file:line:col` 跳转编辑器）。
 - **原生 AI 助手**：支持 OpenAI 兼容接口与 Ollama 流式输出，包含 `Ctrl+K` 命令生成/解释、失败命令一键诊断与侧栏多轮对话。
-- **Win11 外观与桌面集成**：内置 `薄雾暮色`、`薄雾晨霜`、`Catppuccin`、`Tokyo Night`、`Nord`、`Rosé Pine` 7 套主题，支持 DWM 圆角/材质/不透明度、单实例、系统托盘与全局 Quake 唤出（``Ctrl+` ``）。
+- **Win11 外观与桌面集成**：内置 `薄雾暮色`、`薄雾晨霜`、`Catppuccin`、`Tokyo Night`、`Nord`、`Rosé Pine` 7 套主题即时切换，支持 DWM 圆角/材质/不透明度、单实例、系统托盘与全局 Quake 唤出（``Ctrl+` ``）。
+- **系统字体热重载与自定义壁纸**：枚举 Windows 已安装系统字体，支持 `终端字体` / `中文回退` / `界面字体` 三槽搜索筛选与运行期免重启热重载；支持加载自定义本地图片（`PNG` / `JPG` / `JPEG` / `WebP`）作为 `整窗` 或 `仅终端` 背景壁纸，并提供 `填充` / `适应` / `拉伸` / `平铺` 缩放模式及 `可见度`、`模糊度` 实时调节。
 
 ## 构建与运行
 
@@ -73,5 +74,5 @@ cargo clippy --workspace --all-targets -- -D warnings
 - `crates/lovely-term`：终端模拟器（`alacritty_terminal` + `portable-pty`）、OSC 133/7、搜索、日志高亮、链接解析、Git 状态与递归分屏树。
 - `crates/lovely-ai`：OpenAI 兼容 SSE 与 Ollama NDJSON 流式客户端与提示词构建。
 - `crates/lovely-win`：Win11 DWM 外观、Shell/SSH 自动发现、单实例、系统托盘、全局快捷键与桌面通知。
-- `crates/lovely-ui`：CPUI 0.4.3 界面组件、终端画布、分屏视图、命令面板、设置弹窗与 `LovelyApp` 控制器。
+- `crates/lovely-ui`：CPUI 0.4.3 界面组件、终端画布、分屏视图、壁纸渲染缓存、命令面板、设置弹窗与 `LovelyApp` 控制器。
 - `crates/lovely-app`：`lovelyshell.exe` 入口与端到端 `cpui-test` 集成测试。

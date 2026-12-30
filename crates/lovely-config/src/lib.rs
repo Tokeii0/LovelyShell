@@ -18,8 +18,8 @@ pub use keybindings::{
 pub use model::{
     AiConfig, AiProvider, AppConfig, AppearanceConfig, BackdropMode, CursorStyle, HistoryEntry,
     LogHighlightRule, NotificationConfig, SessionState, ShellKind, ShellProfile, SnippetEntry,
-    SplitAxisState, SplitNodeState, SshHostEntry, TabState, TerminalConfig, WindowConfig,
-    WorkspaceState, default_log_highlight_rules,
+    SplitAxisState, SplitNodeState, SshHostEntry, TabState, TerminalConfig, WallpaperConfig,
+    WallpaperFit, WallpaperScope, WindowConfig, WorkspaceState, default_log_highlight_rules,
 };
 pub use paths::AppPaths;
 pub use store::{

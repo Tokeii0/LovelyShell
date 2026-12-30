@@ -86,6 +86,7 @@ fn render_resize_handle(
     tokens: &UiTokens,
     actions: &mut Vec<SidebarAction>,
 ) {
+    let surface_bg = tokens.surface_bg;
     let border_idle = tokens.border;
 
     let handle_resp = ui
@@ -93,7 +94,8 @@ fn render_resize_handle(
         .track_pointer()
         .aria_label("调整侧边栏宽度")
         .paint(move |p| {
-            let (_, h) = p.size();
+            let (w, h) = p.size();
+            p.rect(Rect::new(0.0, 0.0, w, h), surface_bg);
             p.rect(Rect::new(0.0, 0.0, 1.0, h), border_idle);
         });
 

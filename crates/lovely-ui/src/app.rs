@@ -5239,7 +5239,7 @@ fn build_demo_powerline_stream(is_dark: bool, prompt: &PromptConfig) -> String {
         "\x1b]7;file://localhost/E:/LovelyShell\x07\
          \x1b]133;A\x07{p1}\x1b]133;B\x07cargo test --workspace\r\n\
          \x1b]633;E;cargo test --workspace\x07\x1b]133;C\x07\
-            \x1b[1;38;2;{green}mCompiling\x1b[0m lovely-ui v0.1.0\r\n\
+            \x1b[1;38;2;{green}mCompiling\x1b[0m lovely-ui v{CURRENT_VERSION}\r\n\
              \x1b[1;38;2;{green}mFinished\x1b[0m `test` profile in 1.42s\r\n\
               \x1b[38;2;{cyan}mRunning\x1b[0m 75 tests · 全部通过\r\n\
               路径: crates/lovely-ui/src/app.rs:42:5\r\n\

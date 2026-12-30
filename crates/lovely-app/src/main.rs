@@ -4,6 +4,8 @@
 
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use cpui::{Locale, MotionEffect, Options};
@@ -12,8 +14,10 @@ use lovely_term::sync_prompt_env_file;
 use lovely_ui::app::LovelyApp;
 use lovely_ui::{UiTokens, build_font_set_for};
 use lovely_win::{
-    DEFAULT_APP_ID, SingleInstanceGuard, SingleInstanceOutcome, app_icon_bitmap, discover_shells,
-    parse_ssh_config,
+    ComHandoffOutcome, ComServerRegistration, DEFAULT_APP_ID, HandoffPipeServer, IncomingHandoff,
+    SingleInstanceGuard, SingleInstanceOutcome, app_icon_bitmap, default_handoff_pipe_name,
+    discover_shells, forward_handoff_to_pipe, is_com_handoff_invocation, parse_ssh_config,
+    run_com_handoff_entrypoint,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -52,10 +56,55 @@ fn main() -> Result<()> {
     let paths = AppPaths::resolve();
     init_logging(&paths);
 
-    // Enforce single running instance; secondary launches hand CLI args/CWD to primary and exit.
+    // 1. Intercept COM Default Terminal activation (`--com-handoff` / `-Embedding`) BEFORE
+    //    `SingleInstanceGuard::acquire_default()` so COM servers serve `EstablishPtyHandoff`
+    //    instead of exiting early.
+    let mut initial_handoff: Option<IncomingHandoff> = None;
+    let mut com_guard: Option<ComServerRegistration> = None;
+    if is_com_handoff_invocation(std::env::args()) {
+        match run_com_handoff_entrypoint(None, Duration::from_secs(15)) {
+            Ok(ComHandoffOutcome::ForwardedAndExit) | Ok(ComHandoffOutcome::IdleExit) => {
+                return Ok(());
+            }
+            Ok(ComHandoffOutcome::LaunchPrimary {
+                initial_handoff: handoff,
+                com_guard: guard,
+            }) => {
+                initial_handoff = Some(handoff);
+                com_guard = Some(guard);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "COM default terminal handoff entrypoint failed");
+                return Ok(());
+            }
+        }
+    }
+
+    // 2. Enforce single running instance; secondary launches hand CLI args/CWD (or raced
+    //    cold-start COM handoffs) to primary and exit cleanly.
     let single_instance = match SingleInstanceGuard::acquire_default() {
         Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
-        Ok(SingleInstanceOutcome::ForwardedToExisting) => return Ok(()),
+        Ok(SingleInstanceOutcome::ForwardedToExisting) => {
+            if let Some(mut handoff) = initial_handoff.take() {
+                let pipe_name = default_handoff_pipe_name();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match forward_handoff_to_pipe(&pipe_name, handoff) {
+                        Ok(()) => break,
+                        Err(returned) => {
+                            handoff = returned;
+                            if Instant::now() >= deadline {
+                                tracing::warn!("timed out forwarding raced COM handoff to primary");
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+            drop(com_guard);
+            return Ok(());
+        }
         Err(err) => {
             tracing::warn!(error = %err, "single-instance guard unavailable; continuing standalone");
             None
@@ -88,6 +137,8 @@ fn main() -> Result<()> {
     let win_w = cfg.window.width.clamp(760.0, 3840.0);
     let win_h = cfg.window.height.clamp(480.0, 2160.0);
 
+    let has_initial_handoff = initial_handoff.is_some();
+
     let options = Options::new("LovelyShell")
         .app_id(DEFAULT_APP_ID)
         .size(win_w, win_h)
@@ -96,7 +147,7 @@ fn main() -> Result<()> {
         .decorations(false)
         .transparent(false)
         .maximized(cfg.window.maximized)
-        .visible(!cfg.window.start_minimized)
+        .visible(has_initial_handoff || !cfg.window.start_minimized)
         .locale(Locale::zh_cn())
         .theme(
             tokens
@@ -106,7 +157,41 @@ fn main() -> Result<()> {
         .fonts(build_font_set_for(&cfg.appearance))
         .icon(app_icon_bitmap());
 
-    let app = LovelyApp::new_live(config_mgr, discovered_ssh, single_instance, initial_cwd);
+    let mut app = LovelyApp::new_live_with_handoff(
+        config_mgr,
+        discovered_ssh,
+        single_instance,
+        initial_cwd,
+        initial_handoff,
+    );
+
+    let (handoff_tx, handoff_rx) = mpsc::channel::<IncomingHandoff>();
+    app.attach_handoff_channel(handoff_rx);
+    let app_wake = app.wake_callback();
+
+    if let Some(ref guard) = com_guard {
+        let tx = handoff_tx.clone();
+        let wake = Arc::clone(&app_wake);
+        guard.set_local_sink(move |handoff| {
+            if tx.send(handoff).is_ok() {
+                wake();
+            }
+        });
+    }
+
+    let _handoff_pipe_server = match HandoffPipeServer::start(move |handoff| {
+        if handoff_tx.send(handoff).is_ok() {
+            app_wake();
+        }
+    }) {
+        Ok(server) => Some(server),
+        Err(err) => {
+            tracing::warn!(error = %err, "default terminal handoff pipe server unavailable");
+            None
+        }
+    };
+    let _com_guard = com_guard;
+
     cpui::run(options, app).context("LovelyShell 主循环异常退出")?;
     Ok(())
 }

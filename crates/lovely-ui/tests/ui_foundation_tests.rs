@@ -6,6 +6,7 @@ use lovely_config::{
     WallpaperFit, WallpaperScope, builtin_themes, resolve_theme,
 };
 use lovely_ui::command_palette::*;
+use lovely_ui::model::{DefaultTerminalAction, DefaultTerminalViewStatus};
 use lovely_ui::settings_view::*;
 use lovely_ui::theme_bridge::*;
 use lovely_ui::wallpaper::*;
@@ -987,4 +988,163 @@ fn cpui_test_settings_ai_providers_autocomplete_and_connection_test() {
     });
     h.frame();
     assert!(h.find(Role::Label, "连接正常 · 142ms").is_some());
+}
+
+#[test]
+fn cpui_test_settings_desktop_auto_update_controls() {
+    let cfg = AppConfig::default();
+    assert!(cfg.window.check_updates_on_startup);
+    let tokens = UiTokens::from_config(&cfg);
+    let mut state = SettingsState::new(&cfg);
+    state.open_with(&cfg);
+    state.active_tab = SettingsTab::Desktop;
+
+    let app = SettingsHarnessApp {
+        state,
+        tokens,
+        actions: Vec::new(),
+    };
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1120, 760)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+    h.frame();
+
+    // Scroll right settings pane slightly so the `更新` section is comfortably in view.
+    h.scroll_at((680.0, 380.0), 0.0, 180.0);
+    h.frame();
+
+    assert!(h.find(Role::Label, "更新").is_some());
+    let expected_ver = format!(
+        "v{}",
+        lovely_win::CURRENT_VERSION.trim_start_matches(['v', 'V'])
+    );
+    assert!(h.find(Role::Label, &expected_ver).is_some());
+
+    // Toggle startup auto-update check off -> emits Save with updated flag.
+    h.click(Role::Switch, "启动时自动检查更新");
+    assert!(!h.app.state.draft.window.check_updates_on_startup);
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if !saved.window.check_updates_on_startup
+    ));
+
+    // Clicking `检查更新` sets one-shot request flag.
+    assert!(!h.app.state.take_check_updates_requested());
+    h.click(Role::Button, "检查更新");
+    assert!(h.app.state.take_check_updates_requested());
+    assert!(!h.app.state.take_check_updates_requested());
+}
+
+#[test]
+fn cpui_test_settings_desktop_default_terminal_controls() {
+    let cfg = AppConfig::default();
+    let tokens = UiTokens::from_config(&cfg);
+    let mut state = SettingsState::new(&cfg);
+    state.open_with(&cfg);
+    state.active_tab = SettingsTab::Desktop;
+
+    let app = SettingsHarnessApp {
+        state,
+        tokens,
+        actions: Vec::new(),
+    };
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1120, 760)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+    h.frame();
+
+    // Scroll right settings pane down so the `默认终端` section is fully in view.
+    h.scroll_at((680.0, 380.0), 0.0, 360.0);
+    h.frame();
+
+    assert!(h.find(Role::Label, "默认终端").is_some());
+    assert!(h.find(Role::Label, "未注册").is_some());
+    assert!(h.find(Role::Label, "系统默认").is_some());
+
+    // 1. Unregistered / system default -> `注册到列表`, `系统设置`, `设为默认` emit exact actions.
+    h.click(Role::Button, "注册到列表");
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        Some(DefaultTerminalAction::RegisterSparsePackage)
+    );
+    assert_eq!(h.app.state.take_default_terminal_action(), None);
+
+    h.click(Role::Button, "系统设置");
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        Some(DefaultTerminalAction::OpenWindowsSettings)
+    );
+
+    h.click(Role::Button, "设为默认");
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        Some(DefaultTerminalAction::SetAsDefault)
+    );
+
+    // 2. Registered & active default -> labels flip to `已注册` / `已接管` + `注销` / `恢复默认` + feedback line.
+    h.app
+        .state
+        .set_default_terminal_status(DefaultTerminalViewStatus {
+            developer_mode_enabled: true,
+            console_host_available: true,
+            sparse_package_registered: true,
+            com_registry_registered: true,
+            is_active_default: true,
+            busy: false,
+            feedback: Some("已设为默认终端".into()),
+            feedback_is_error: false,
+        });
+    h.frame();
+    h.scroll_at((680.0, 380.0), 0.0, 120.0);
+    h.frame();
+
+    assert!(h.find(Role::Label, "已注册").is_some());
+    assert!(h.find(Role::Label, "已接管").is_some());
+    assert!(h.find(Role::Label, "已设为默认终端").is_some());
+
+    h.click(Role::Button, "注销");
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        Some(DefaultTerminalAction::UnregisterSparsePackage)
+    );
+
+    h.click(Role::Button, "恢复默认");
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        Some(DefaultTerminalAction::RestoreDefault)
+    );
+
+    // 3. Busy state disables buttons and blocks duplicate actions; error feedback renders cleanly.
+    h.app
+        .state
+        .set_default_terminal_status(DefaultTerminalViewStatus {
+            developer_mode_enabled: false,
+            console_host_available: true,
+            sparse_package_registered: false,
+            com_registry_registered: false,
+            is_active_default: false,
+            busy: true,
+            feedback: Some("需开启开发者模式".into()),
+            feedback_is_error: true,
+        });
+    h.frame();
+
+    assert!(h.find(Role::Label, "需开启开发者模式").is_some());
+    let reg_btn = h.get(Role::Button, "注册到列表");
+    h.click_at(reg_btn.center());
+    let set_btn = h.get(Role::Button, "设为默认");
+    h.click_at(set_btn.center());
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        None,
+        "busy state must disable default terminal action buttons"
+    );
 }

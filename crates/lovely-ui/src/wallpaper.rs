@@ -134,8 +134,14 @@ struct RenderKey {
     base_bg: ColorRgb,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TintedRenderKey {
+    base: RenderKey,
+    tint_rgba: [u8; 4],
+}
+
 /// Stateful wallpaper cache storing the decoded source image, 120×68 Settings thumbnail,
-/// and viewport-keyed pre-rendered RGBA surface.
+/// and viewport-keyed pre-rendered RGBA surfaces (untinted & pre-tinted opaque).
 #[derive(Debug, Default)]
 pub struct WallpaperCache {
     loaded_key: Option<SourceKey>,
@@ -146,6 +152,8 @@ pub struct WallpaperCache {
     error: Option<String>,
     render_key: Option<RenderKey>,
     rendered: Option<RenderedWallpaper>,
+    tinted_render_key: Option<TintedRenderKey>,
+    tinted_rendered: Option<RenderedWallpaper>,
     next_revision: u64,
 }
 
@@ -163,6 +171,8 @@ impl WallpaperCache {
         self.error = None;
         self.render_key = None;
         self.rendered = None;
+        self.tinted_render_key = None;
+        self.tinted_rendered = None;
     }
 
     /// Ensure the wallpaper at `path` is decoded and cached (reloads if file size/mtime changed).
@@ -194,6 +204,8 @@ impl WallpaperCache {
                 self.thumbnail = None;
                 self.render_key = None;
                 self.rendered = None;
+                self.tinted_render_key = None;
+                self.tinted_rendered = None;
                 self.file_name = Some(file_name);
                 self.error = Some("图片文件不存在".to_string());
                 return;
@@ -222,6 +234,8 @@ impl WallpaperCache {
                 self.thumbnail = None;
                 self.render_key = None;
                 self.rendered = None;
+                self.tinted_render_key = None;
+                self.tinted_rendered = None;
                 self.file_name = Some(file_name);
                 self.error = Some(err);
             }
@@ -249,6 +263,8 @@ impl WallpaperCache {
         self.error = None;
         self.render_key = None;
         self.rendered = None;
+        self.tinted_render_key = None;
+        self.tinted_rendered = None;
     }
 
     /// Cached 120×68 thumbnail bitmap for Settings preview.
@@ -318,6 +334,97 @@ impl WallpaperCache {
         self.render_key = Some(key);
         self.rendered.as_ref()
     }
+
+    /// Return (or build & cache) a pre-composited **100% opaque (`a == 255`)** RGBA buffer with
+    /// `tint` blended directly over the fitted & blurred wallpaper once, avoiding per-frame
+    /// full-viewport alpha blending during rapid terminal scrolling.
+    pub fn render_for_viewport_tinted(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+        fit: WallpaperFit,
+        blur_px: f32,
+        base_bg: ColorRgb,
+        tint: Color,
+    ) -> Option<&RenderedWallpaper> {
+        if width_px == 0 || height_px == 0 || self.source.is_none() {
+            return None;
+        }
+        let clamped_blur = if blur_px.is_finite() {
+            blur_px.clamp(0.0, 24.0)
+        } else {
+            0.0
+        };
+        let blur_tenths = (clamped_blur * 10.0).round() as u16;
+        let base_key = RenderKey {
+            source_id: self.source_id,
+            width_px,
+            height_px,
+            fit,
+            blur_tenths,
+            base_bg,
+        };
+        let tint_rgba = color_to_rgba8(tint);
+        let key = TintedRenderKey {
+            base: base_key,
+            tint_rgba,
+        };
+
+        if self.tinted_render_key == Some(key) && self.tinted_rendered.is_some() {
+            return self.tinted_rendered.as_ref();
+        }
+
+        let base_rgba = Arc::clone(
+            &self
+                .render_for_viewport(width_px, height_px, fit, clamped_blur, base_bg)?
+                .rgba,
+        );
+        let tinted_rgba: Arc<[u8]> = if tint_rgba[3] == 0 {
+            base_rgba
+        } else if tint_rgba[3] == 255 {
+            let mut solid = vec![0u8; base_rgba.len()];
+            fill_opaque_rgb(&mut solid, ColorRgb::new(tint_rgba[0], tint_rgba[1], tint_rgba[2]));
+            Arc::from(solid)
+        } else {
+            let alpha = u32::from(tint_rgba[3]);
+            let inv = 255 - alpha;
+            let tr_a = u32::from(tint_rgba[0]) * alpha + 127;
+            let tg_a = u32::from(tint_rgba[1]) * alpha + 127;
+            let tb_a = u32::from(tint_rgba[2]) * alpha + 127;
+            let mut out = vec![0u8; base_rgba.len()];
+            for (src_px, dst_px) in base_rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst_px[0] = ((u32::from(src_px[0]) * inv + tr_a) / 255) as u8;
+                dst_px[1] = ((u32::from(src_px[1]) * inv + tg_a) / 255) as u8;
+                dst_px[2] = ((u32::from(src_px[2]) * inv + tb_a) / 255) as u8;
+                dst_px[3] = 255;
+            }
+            Arc::from(out)
+        };
+
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        self.tinted_rendered = Some(RenderedWallpaper {
+            rgba: tinted_rgba,
+            width_px,
+            height_px,
+            revision: self.next_revision,
+        });
+        self.tinted_render_key = Some(key);
+        self.tinted_rendered.as_ref()
+    }
+}
+
+fn color_to_rgba8(c: Color) -> [u8; 4] {
+    [
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
 }
 
 /// Blit the aligned sub-rectangle of `wp` covering `rect` (relative to `origin_logical` at `scale`)
@@ -709,5 +816,74 @@ fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
             sum_g = sum_g + u32::from(src[add_i + 1]) - u32::from(src[rem_i + 1]);
             sum_b = sum_b + u32::from(src[add_i + 2]) - u32::from(src[rem_i + 2]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_for_viewport_tinted_precomposites_opaque_and_caches_by_tint() {
+        let mut rgba = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            rgba.extend_from_slice(&[200, 100, 50, 255]);
+        }
+        let img = WallpaperImage::from_rgba(4, 4, rgba).expect("valid test image");
+        let mut cache = WallpaperCache::new();
+        cache.set_image_direct("test.png", img);
+
+        let base_bg = ColorRgb::new(20, 24, 30);
+        let tint_a = Color {
+            r: 20.0 / 255.0,
+            g: 30.0 / 255.0,
+            b: 40.0 / 255.0,
+            a: 0.5,
+        };
+
+        let (rev1, ptr1, first_px) = {
+            let wp = cache
+                .render_for_viewport_tinted(8, 8, WallpaperFit::Cover, 0.0, base_bg, tint_a)
+                .expect("tinted render");
+            assert_eq!(wp.width_px, 8);
+            assert_eq!(wp.height_px, 8);
+            assert!(
+                wp.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+                "pre-tinted wallpaper pixels must be 100% opaque"
+            );
+            (
+                wp.revision,
+                wp.rgba.as_ptr(),
+                [wp.rgba[0], wp.rgba[1], wp.rgba[2], wp.rgba[3]],
+            )
+        };
+        // ~50% blend of (200,100,50) with (20,30,40) -> (~110, ~65, ~45, 255)
+        assert!((i32::from(first_px[0]) - 110).abs() <= 1);
+        assert!((i32::from(first_px[1]) - 65).abs() <= 1);
+        assert!((i32::from(first_px[2]) - 45).abs() <= 1);
+        assert_eq!(first_px[3], 255);
+
+        // Cache hit: identical revision and underlying buffer pointer.
+        {
+            let wp_hit = cache
+                .render_for_viewport_tinted(8, 8, WallpaperFit::Cover, 0.0, base_bg, tint_a)
+                .expect("cached tinted render");
+            assert_eq!(wp_hit.revision, rev1);
+            assert_eq!(wp_hit.rgba.as_ptr(), ptr1);
+        }
+
+        // Changing tint invalidates tinted cache and bumps revision.
+        let tint_b = Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.75,
+        };
+        let wp2 = cache
+            .render_for_viewport_tinted(8, 8, WallpaperFit::Cover, 0.0, base_bg, tint_b)
+            .expect("re-tinted render");
+        assert!(wp2.revision > rev1);
+        assert_eq!(wp2.rgba[3], 255);
+        assert!(wp2.rgba[0] < first_px[0]);
     }
 }

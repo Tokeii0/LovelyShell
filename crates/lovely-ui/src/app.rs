@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -24,16 +24,22 @@ use lovely_config::{
     SplitNodeState, SshHostEntry, SshStore, TabState, ThemePalette, WallpaperConfig,
     WallpaperScope, WorkspaceState, builtin_themes,
 };
+#[cfg(windows)]
+use lovely_term::AttachedConPtyHandles;
 use lovely_term::{
     DetectedLink, FocusDirection, GitStatusInfo, GitStatusMonitor, LinkTarget, PaneId,
     SessionOptions, SplitAxis, SplitNode, TermWakeupCallback, TermWakeupEvent, TerminalSession,
     sync_prompt_env_file,
 };
 use lovely_win::{
-    DEFAULT_APP_ID, GlobalHotkeyManager, HotkeyEvent, NotificationManager, SingleInstanceGuard,
-    SystemMetrics, SystemMetricsSampler, TrayEvent, TrayManager, apply_window_appearance,
-    extract_hwnd, open_file_in_editor, open_url_or_path, reveal_in_explorer,
-    toggle_window_visibility,
+    CURRENT_VERSION, DEFAULT_APP_ID, DefaultTerminalStatus, GlobalHotkeyManager, HotkeyEvent,
+    IncomingHandoff, NotificationManager, ReleaseInfo, SingleInstanceGuard, SystemMetrics,
+    SystemMetricsSampler, TrayEvent, TrayManager, UpdateCheckOutcome, UpdateDownloadEvent,
+    apply_staged_update_and_relaunch, apply_window_appearance, check_latest_release_async,
+    download_and_verify_async, extract_hwnd, is_com_handoff_invocation, open_file_in_editor,
+    open_url_or_path, open_windows_default_terminal_settings, query_default_terminal_status,
+    register_sparse_package, restore_default_terminal, reveal_in_explorer, set_as_default_terminal,
+    toggle_window_visibility, unregister_sparse_package,
 };
 use uuid::Uuid;
 
@@ -42,13 +48,15 @@ use crate::command_palette::{
 };
 use crate::inline_overlays::{
     render_ai_inline_overlay_in_rect, render_gutter_menu, render_search_bar, render_toast,
+    render_update_modal,
 };
 use crate::model::{
-    GutterMenuState, InlineAiOverlayState, LastCommandStatus, OverlayAction, ProfileSummary,
-    SearchOverlayState, SidebarAction, SidebarSection, SidebarTabSummary, SidebarUiState,
-    SidebarView, SplitViewAction, StatusbarAction, StatusbarView, TabStatusDot,
-    TerminalPaneAction, TerminalPaneMeta, TitlebarAction, TitlebarView, ToastState, ToastTone,
-    WorkspaceSummary,
+    DefaultTerminalAction, DefaultTerminalViewStatus, GutterMenuState, InlineAiOverlayState,
+    LastCommandStatus, OverlayAction, ProfileSummary, SearchOverlayState, SidebarAction,
+    SidebarSection, SidebarTabSummary, SidebarUiState, SidebarView, SplitViewAction,
+    StatusbarAction, StatusbarVersionBadge, StatusbarView, TabStatusDot, TerminalPaneAction,
+    TerminalPaneMeta, TitlebarAction, TitlebarView, ToastState, ToastTone, UpdateModalAction,
+    UpdateModalPhase, UpdateModalState, WorkspaceSummary,
 };
 use crate::settings_view::{
     FontSlot, SettingsAction, SettingsAiCommand, SettingsState, SettingsTab, SettingsViewContext,
@@ -56,7 +64,7 @@ use crate::settings_view::{
 };
 use crate::sidebar::render_sidebar_with_metrics;
 use crate::split_view::{SplitDragState, render_split_tree_with_wallpaper};
-use crate::statusbar::render_statusbar;
+use crate::statusbar::render_statusbar_with_version;
 use crate::terminal_view::{
     PanePaintJob, TerminalViewState, WallpaperBackdrop, paint_terminal_pane,
 };
@@ -141,6 +149,12 @@ struct ActiveAiStream {
     target: AiStreamTarget,
 }
 
+struct DefaultTerminalResult {
+    status: DefaultTerminalStatus,
+    feedback: Option<String>,
+    is_error: bool,
+}
+
 #[derive(Default)]
 struct DesktopRuntime {
     single_instance: Option<SingleInstanceGuard>,
@@ -186,6 +200,7 @@ pub struct LovelyApp {
     git_monitor: Option<GitStatusMonitor>,
     demo_git_status: Option<GitStatusInfo>,
     demo_primary_pane: Option<PaneId>,
+    demo_refresh_gen: u64,
 
     ai_client: AiClient,
     ai_messages: Vec<ChatMessage>,
@@ -226,16 +241,44 @@ pub struct LovelyApp {
     // Async AI settings actions (model list fetching & endpoint connection test)
     pending_ai_models_rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
     pending_ai_test_rx: Option<mpsc::Receiver<ConnectionTestResult>>,
+
+    // GitHub Releases auto-updater state
+    update_modal: UpdateModalState,
+    latest_release: Option<ReleaseInfo>,
+    staged_update_path: Option<PathBuf>,
+    update_check_rx: Option<mpsc::Receiver<UpdateCheckOutcome>>,
+    update_download_rx: Option<mpsc::Receiver<UpdateDownloadEvent>>,
+    update_download_cancel: Option<Arc<AtomicBool>>,
+    update_api_override: Option<String>,
+
+    // Windows 11 Default Terminal COM handoff & Settings integration
+    handoff_rx: Option<mpsc::Receiver<IncomingHandoff>>,
+    pending_focus_window: bool,
+    default_terminal_rx: Option<mpsc::Receiver<DefaultTerminalResult>>,
+    default_terminal_status_loaded: bool,
+    last_settings_tab: SettingsTab,
 }
 
 impl LovelyApp {
     /// Construct the full production Windows application wired to ConPTY, DWM, tray,
     /// global Quake hotkey, toast notifications, Git monitor, and TOML hot-reload.
     pub fn new_live(
+        config_mgr: ConfigManager,
+        discovered_ssh: Vec<SshHostEntry>,
+        single_instance: Option<SingleInstanceGuard>,
+        initial_cwd: Option<String>,
+    ) -> Self {
+        Self::new_live_with_handoff(config_mgr, discovered_ssh, single_instance, initial_cwd, None)
+    }
+
+    /// Construct the production Windows application, optionally attaching an initial
+    /// cold-start Windows 11 Default Terminal ConPTY handoff as the active tab.
+    pub fn new_live_with_handoff(
         mut config_mgr: ConfigManager,
         discovered_ssh: Vec<SshHostEntry>,
         single_instance: Option<SingleInstanceGuard>,
         initial_cwd: Option<String>,
+        initial_handoff: Option<IncomingHandoff>,
     ) -> Self {
         let paths = config_mgr.paths().clone();
         let config = config_mgr.config().clone();
@@ -299,6 +342,16 @@ impl LovelyApp {
         let mut sysmon_sampler = SystemMetricsSampler::new();
         let cached_sysmon = sysmon_sampler.sample();
 
+        let update_check_rx = if config.window.check_updates_on_startup {
+            Some(check_latest_release_async(
+                CURRENT_VERSION,
+                None,
+                Some(Arc::clone(&wake_fn)),
+            ))
+        } else {
+            None
+        };
+
         let mut app = Self {
             is_headless: false,
             config_mgr: Some(config_mgr),
@@ -328,6 +381,7 @@ impl LovelyApp {
             git_monitor,
             demo_git_status: None,
             demo_primary_pane: None,
+            demo_refresh_gen: 0,
             ai_client: AiClient::new(),
             ai_messages: Vec::new(),
             ai_error: None,
@@ -360,6 +414,18 @@ impl LovelyApp {
             last_sysmon_sample: Some(Instant::now()),
             pending_ai_models_rx: None,
             pending_ai_test_rx: None,
+            update_modal: UpdateModalState::new(CURRENT_VERSION),
+            latest_release: None,
+            staged_update_path: None,
+            update_check_rx,
+            update_download_rx: None,
+            update_download_cancel: None,
+            update_api_override: None,
+            handoff_rx: None,
+            pending_focus_window: false,
+            default_terminal_rx: None,
+            default_terminal_status_loaded: false,
+            last_settings_tab: SettingsTab::Appearance,
         };
 
         let _ = sync_prompt_env_file(&app.config.terminal.prompt, app.palette.is_dark);
@@ -376,7 +442,15 @@ impl LovelyApp {
                 active_tab_id: None,
             });
             app.active_workspace_id = ws_id;
-            app.spawn_tab_in_active_workspace(None, initial_cwd);
+            if let Some(handoff) = initial_handoff {
+                if app.open_handoff_tab(handoff).is_none() {
+                    app.spawn_tab_in_active_workspace(None, initial_cwd);
+                }
+            } else {
+                app.spawn_tab_in_active_workspace(None, initial_cwd);
+            }
+        } else if let Some(handoff) = initial_handoff {
+            let _ = app.open_handoff_tab(handoff);
         } else if let Some(cwd) = initial_cwd {
             app.spawn_tab_in_active_workspace(None, Some(cwd));
         }
@@ -440,6 +514,7 @@ impl LovelyApp {
                 behind: 0,
             }),
             demo_primary_pane: None,
+            demo_refresh_gen: 0,
             ai_client: AiClient::new(),
             ai_messages: demo_ai_messages(),
             ai_error: None,
@@ -474,6 +549,18 @@ impl LovelyApp {
             last_sysmon_sample: None,
             pending_ai_models_rx: None,
             pending_ai_test_rx: None,
+            update_modal: UpdateModalState::new(CURRENT_VERSION),
+            latest_release: None,
+            staged_update_path: None,
+            update_check_rx: None,
+            update_download_rx: None,
+            update_download_cancel: None,
+            update_api_override: None,
+            handoff_rx: None,
+            pending_focus_window: false,
+            default_terminal_rx: None,
+            default_terminal_status_loaded: false,
+            last_settings_tab: SettingsTab::Appearance,
         };
 
         app.populate_demo_workspaces();
@@ -597,14 +684,186 @@ impl LovelyApp {
     pub fn open_command_palette(&mut self) {
         self.settings_state.close();
         self.gutter_menu_state.close();
+        self.update_modal.close();
         self.palette_state.open();
     }
 
     pub fn open_settings(&mut self, tab: SettingsTab) {
         self.palette_state.close();
         self.gutter_menu_state.close();
+        self.update_modal.close();
         self.settings_state.open_with(&self.config);
         self.settings_state.active_tab = tab;
+    }
+
+    /// Override the GitHub Releases API URL in integration tests (e.g. local mock `TcpListener`).
+    pub fn set_update_api_override_for_test(&mut self, url: String) {
+        self.update_api_override = Some(url);
+    }
+
+    /// Pre-populate software update modal state & latest release badge for deterministic visual demos.
+    pub fn set_demo_update_modal(
+        &mut self,
+        open: bool,
+        latest_release: Option<ReleaseInfo>,
+        phase: UpdateModalPhase,
+    ) {
+        self.latest_release = latest_release;
+        self.update_modal.open = open;
+        self.update_modal.phase = phase;
+    }
+
+    pub fn is_update_modal_open(&self) -> bool {
+        self.update_modal.open
+    }
+
+    pub fn staged_update_path(&self) -> Option<&Path> {
+        self.staged_update_path.as_deref()
+    }
+
+    pub fn active_pane_display_offset(&self) -> usize {
+        self.active_pane_id()
+            .and_then(|pid| self.sessions.get(&pid))
+            .map(|s| s.snapshot().display_offset)
+            .unwrap_or(0)
+    }
+
+    pub fn active_pane_history_size(&self) -> usize {
+        self.active_pane_id()
+            .and_then(|pid| self.sessions.get(&pid))
+            .map(|s| s.snapshot().history_size)
+            .unwrap_or(0)
+    }
+
+    pub fn scroll_active_pane_to_offset(&mut self, offset: usize) {
+        if let Some(pid) = self.active_pane_id()
+            && let Some(s) = self.sessions.get(&pid)
+            && s.scroll_to_display_offset(offset)
+            && let Some(vs) = self.view_states.get_mut(&pid)
+        {
+            vs.bump_revision();
+        }
+    }
+
+    /// Return recent visible lines from the active terminal pane (used by integration tests).
+    pub fn active_pane_recent_text(&self, max_lines: usize) -> String {
+        self.active_pane_id()
+            .and_then(|pid| self.sessions.get(&pid))
+            .map(|s| s.recent_lines(max_lines))
+            .unwrap_or_default()
+    }
+
+    /// Pre-populate Default Terminal status in Settings for deterministic headless visual tests.
+    pub fn set_demo_default_terminal_status(&mut self, status: DefaultTerminalViewStatus) {
+        self.settings_state.set_default_terminal_status(status);
+        self.default_terminal_status_loaded = true;
+    }
+
+    /// Return a coalesced wakeup closure suitable for background IPC / COM callbacks in `main.rs`.
+    pub fn wake_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.make_wake_fn()
+    }
+
+    /// Attach a channel delivering incoming Windows 11 Default Terminal ConPTY handoffs.
+    pub fn attach_handoff_channel(&mut self, rx: mpsc::Receiver<IncomingHandoff>) {
+        self.handoff_rx = Some(rx);
+    }
+
+    /// Open a received Windows 11 Default Terminal ConPTY handoff as a new active tab in the
+    /// currently focused workspace, reusing the existing primary window.
+    #[cfg(windows)]
+    pub fn open_handoff_tab(&mut self, handoff: IncomingHandoff) -> Option<PaneId> {
+        let pane_id = PaneId::new();
+        let cleaned_title = handoff
+            .title
+            .as_deref()
+            .map(|raw| clean_shell_osc_title(raw, "外部终端"))
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "外部终端".into());
+        let cols = handoff.cols.max(2);
+        let rows = handoff.rows.max(1);
+        let handles = AttachedConPtyHandles {
+            term_in_write: handoff.term_in_write,
+            term_out_read: handoff.term_out_read,
+            signal_write: handoff.signal_write,
+            reference: handoff.reference,
+            server_proc: handoff.server_proc,
+            client_proc: handoff.client_proc,
+            title: Some(cleaned_title.clone()),
+            initial_cols: cols,
+            initial_rows: rows,
+        };
+
+        let options = self.current_session_options();
+        let wakeup = self.make_term_wakeup_cb();
+        let session = match TerminalSession::attach_handoff_with_id(pane_id, handles, options, wakeup)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to attach Windows Default Terminal handoff");
+                self.show_toast("外部终端连接失败", ToastTone::Error);
+                return None;
+            }
+        };
+
+        let tag = self.allocate_tag();
+        self.panes.insert(
+            pane_id,
+            PaneRecord {
+                custom_area_tag: tag,
+                profile_id: "default-terminal-handoff".into(),
+                profile_name: cleaned_title.clone(),
+                shell_kind: ShellKind::Custom,
+                wsl_distro: None,
+                fallback_cwd: None,
+                override_title: Some(cleaned_title),
+                has_unread_bell: false,
+                last_git_cwd: None,
+                last_command: None,
+                last_cols: cols,
+                last_rows: rows,
+            },
+        );
+        self.sessions.insert(pane_id, session);
+        self.view_states.insert(pane_id, TerminalViewState::new());
+
+        let tab_id = Uuid::new_v4();
+        let tab = TabRecord {
+            id: tab_id,
+            custom_title: None,
+            pinned: false,
+            split_root: SplitNode::leaf(pane_id),
+            active_pane_id: pane_id,
+            zoomed_pane: None,
+            broadcast_active: false,
+            split_drag: SplitDragState::new(),
+        };
+
+        if self.workspaces.is_empty() {
+            let ws_id = Uuid::new_v4();
+            self.workspaces.push(WorkspaceRecord {
+                id: ws_id,
+                name: "默认工作区".into(),
+                tabs: vec![tab],
+                active_tab_id: Some(tab_id),
+            });
+            self.active_workspace_id = ws_id;
+        } else if let Some(ws) = self.active_workspace_mut() {
+            ws.tabs.push(tab);
+            ws.active_tab_id = Some(tab_id);
+        }
+
+        self.sync_pane_focus();
+        self.pending_focus_window = true;
+        if let Some(waker) = self.waker_slot.get() {
+            waker.wake();
+        }
+        Some(pane_id)
+    }
+
+    #[cfg(not(windows))]
+    pub fn open_handoff_tab(&mut self, _handoff: IncomingHandoff) -> Option<PaneId> {
+        None
     }
 
     pub fn open_search(&mut self, query: &str) {
@@ -1328,6 +1587,12 @@ impl LovelyApp {
                 });
             }
             self.sessions.insert(primary_pid, refreshed);
+            self.demo_refresh_gen = self.demo_refresh_gen.wrapping_add(1).max(1);
+            let mut fresh_vs = TerminalViewState::new();
+            for _ in 0..self.demo_refresh_gen {
+                fresh_vs.bump_revision();
+            }
+            self.view_states.insert(primary_pid, fresh_vs);
         }
 
         for session in self.sessions.values() {
@@ -1803,6 +2068,452 @@ impl LovelyApp {
     }
 
     // -----------------------------------------------------------------------
+    // GitHub Releases auto-updater (check, streaming download, SHA-256, apply)
+    // -----------------------------------------------------------------------
+
+    fn start_update_check(&mut self, open_modal: bool) {
+        if open_modal {
+            self.palette_state.close();
+            self.settings_state.close();
+            self.gutter_menu_state.close();
+            self.update_modal.open();
+        }
+        if self.update_download_rx.is_some() {
+            return;
+        }
+        if self.update_check_rx.is_none() {
+            if self.update_modal.open {
+                self.update_modal.phase = UpdateModalPhase::Checking;
+            }
+            let rx = check_latest_release_async(
+                CURRENT_VERSION,
+                self.update_api_override.clone(),
+                Some(self.make_wake_fn()),
+            );
+            self.update_check_rx = Some(rx);
+        } else if open_modal
+            && !matches!(
+                self.update_modal.phase,
+                UpdateModalPhase::Downloading { .. }
+                    | UpdateModalPhase::Verifying { .. }
+                    | UpdateModalPhase::ReadyToInstall { .. }
+            )
+        {
+            self.update_modal.phase = UpdateModalPhase::Checking;
+        }
+    }
+
+    fn open_update_dialog(&mut self) {
+        self.palette_state.close();
+        self.settings_state.close();
+        self.gutter_menu_state.close();
+        self.update_modal.open();
+
+        if self.update_download_rx.is_some()
+            || matches!(
+                self.update_modal.phase,
+                UpdateModalPhase::Downloading { .. } | UpdateModalPhase::Verifying { .. }
+            )
+        {
+            return;
+        }
+        if self
+            .staged_update_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+        {
+            let version = self
+                .latest_release
+                .as_ref()
+                .map(|r| r.version.clone())
+                .unwrap_or_default();
+            self.update_modal.phase = UpdateModalPhase::ReadyToInstall { version };
+            return;
+        }
+        if let Some(ref info) = self.latest_release {
+            self.update_modal.phase = UpdateModalPhase::Available {
+                version: info.version.clone(),
+                notes: info.notes.clone(),
+                html_url: info.html_url.clone(),
+                size_bytes: info.download_size,
+            };
+            return;
+        }
+        self.start_update_check(true);
+    }
+
+    fn drain_updater_events(&mut self) -> bool {
+        let mut changed = false;
+
+        let check_result = if let Some(ref rx) = self.update_check_rx {
+            match rx.try_recv() {
+                Ok(outcome) => Some(Some(outcome)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(mpsc::TryRecvError::Empty) => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(maybe_outcome) = check_result {
+            self.update_check_rx = None;
+            changed = true;
+            match maybe_outcome {
+                Some(UpdateCheckOutcome::Available(info)) => {
+                    if self.latest_release.as_ref().map(|r| &r.version) != Some(&info.version) {
+                        self.staged_update_path = None;
+                    }
+                    let modal_phase = UpdateModalPhase::Available {
+                        version: info.version.clone(),
+                        notes: info.notes.clone(),
+                        html_url: info.html_url.clone(),
+                        size_bytes: info.download_size,
+                    };
+                    self.latest_release = Some(info);
+                    if self.update_modal.open
+                        && !matches!(
+                            self.update_modal.phase,
+                            UpdateModalPhase::Downloading { .. }
+                                | UpdateModalPhase::Verifying { .. }
+                                | UpdateModalPhase::ReadyToInstall { .. }
+                        )
+                    {
+                        self.update_modal.phase = modal_phase;
+                    }
+                }
+                Some(UpdateCheckOutcome::UpToDate) => {
+                    self.latest_release = None;
+                    self.staged_update_path = None;
+                    if self.update_modal.open {
+                        self.update_modal.phase = UpdateModalPhase::UpToDate;
+                    }
+                }
+                Some(UpdateCheckOutcome::Failed(err)) => {
+                    // Keep silent startup checks non-intrusive when the update modal is closed.
+                    if self.update_modal.open {
+                        self.update_modal.phase = UpdateModalPhase::Error(err);
+                    }
+                }
+                None => {
+                    if self.update_modal.open
+                        && matches!(self.update_modal.phase, UpdateModalPhase::Checking)
+                    {
+                        self.update_modal.phase = UpdateModalPhase::Error("检查失败".into());
+                    }
+                }
+            }
+        }
+
+        let mut dl_events = Vec::new();
+        let mut dl_disconnected = false;
+        if let Some(ref rx) = self.update_download_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => dl_events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        dl_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let dl_version = self
+            .latest_release
+            .as_ref()
+            .map(|r| r.version.clone())
+            .unwrap_or_default();
+        let mut dl_finished = false;
+
+        for ev in dl_events {
+            changed = true;
+            match ev {
+                UpdateDownloadEvent::Progress { downloaded, total } => {
+                    self.update_modal.phase = UpdateModalPhase::Downloading {
+                        version: dl_version.clone(),
+                        downloaded,
+                        total,
+                    };
+                }
+                UpdateDownloadEvent::Verifying => {
+                    self.update_modal.phase = UpdateModalPhase::Verifying {
+                        version: dl_version.clone(),
+                    };
+                }
+                UpdateDownloadEvent::ReadyToInstall(staged_path) => {
+                    self.staged_update_path = Some(staged_path);
+                    self.update_modal.phase = UpdateModalPhase::ReadyToInstall {
+                        version: dl_version.clone(),
+                    };
+                    dl_finished = true;
+                }
+                UpdateDownloadEvent::Failed(err) => {
+                    if err == "已取消"
+                        && let Some(ref info) = self.latest_release
+                    {
+                        self.update_modal.phase = UpdateModalPhase::Available {
+                            version: info.version.clone(),
+                            notes: info.notes.clone(),
+                            html_url: info.html_url.clone(),
+                            size_bytes: info.download_size,
+                        };
+                    } else {
+                        self.update_modal.phase = UpdateModalPhase::Error(err);
+                    }
+                    dl_finished = true;
+                }
+            }
+        }
+
+        if dl_finished || dl_disconnected {
+            self.update_download_rx = None;
+            self.update_download_cancel = None;
+            if dl_disconnected
+                && !dl_finished
+                && matches!(
+                    self.update_modal.phase,
+                    UpdateModalPhase::Downloading { .. } | UpdateModalPhase::Verifying { .. }
+                )
+            {
+                self.update_modal.phase = UpdateModalPhase::Error("下载失败".into());
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    fn handle_update_modal_action(&mut self, ui: &mut Ui<'_>, action: UpdateModalAction) {
+        match action {
+            UpdateModalAction::CheckNow => {
+                self.staged_update_path = None;
+                self.start_update_check(true);
+            }
+            UpdateModalAction::Download => {
+                if let Some(info) = self.latest_release.clone()
+                    && self.update_download_rx.is_none()
+                {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.update_modal.phase = UpdateModalPhase::Downloading {
+                        version: info.version.clone(),
+                        downloaded: 0,
+                        total: (info.download_size > 0).then_some(info.download_size),
+                    };
+                    let rx = download_and_verify_async(
+                        info,
+                        Arc::clone(&cancel),
+                        Some(self.make_wake_fn()),
+                    );
+                    self.update_download_cancel = Some(cancel);
+                    self.update_download_rx = Some(rx);
+                }
+            }
+            UpdateModalAction::CancelDownload => {
+                if let Some(cancel) = self.update_download_cancel.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.update_download_rx = None;
+                if let Some(ref info) = self.latest_release {
+                    self.update_modal.phase = UpdateModalPhase::Available {
+                        version: info.version.clone(),
+                        notes: info.notes.clone(),
+                        html_url: info.html_url.clone(),
+                        size_bytes: info.download_size,
+                    };
+                } else {
+                    self.update_modal.phase = UpdateModalPhase::Idle;
+                }
+            }
+            UpdateModalAction::OpenReleasePage(url) => {
+                if !self.is_headless && !url.trim().is_empty() {
+                    let _ = open_url_or_path(&url);
+                }
+            }
+            UpdateModalAction::InstallAndRestart => {
+                if self.is_headless {
+                    self.show_toast("准备重启更新", ToastTone::Info);
+                    self.update_modal.close();
+                    return;
+                }
+                if let Some(staged_path) = self.staged_update_path.clone() {
+                    self.save_session_state();
+                    if let Some(ref notif) = self.desktop.notifications {
+                        notif.clear();
+                    }
+                    for session in self.sessions.values() {
+                        session.kill();
+                    }
+                    match apply_staged_update_and_relaunch(&staged_path) {
+                        Ok(()) => {
+                            self.force_quit = true;
+                            ui.request_close();
+                            if let Some(waker) = self.waker_slot.get() {
+                                waker.wake();
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to launch staged updater");
+                            self.update_modal.phase = UpdateModalPhase::Error("启动更新失败".into());
+                        }
+                    }
+                }
+            }
+            UpdateModalAction::Close => {
+                self.update_modal.close();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Windows 11 Default Terminal COM handoff & Settings integration
+    // -----------------------------------------------------------------------
+
+    fn drain_handoff_events(&mut self) -> bool {
+        let mut received = Vec::new();
+        if let Some(ref rx) = self.handoff_rx {
+            while let Ok(h) = rx.try_recv() {
+                received.push(h);
+            }
+        }
+        let mut opened = false;
+        for handoff in received {
+            if self.open_handoff_tab(handoff).is_some() {
+                opened = true;
+            }
+        }
+        opened
+    }
+
+    fn refresh_default_terminal_status_async(&mut self) {
+        if self.is_headless || self.default_terminal_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake = self.make_wake_fn();
+        let prev_feedback = self.settings_state.default_terminal.feedback.clone();
+        let prev_is_error = self.settings_state.default_terminal.feedback_is_error;
+        let _ = std::thread::Builder::new()
+            .name("lovely-defterm-query".into())
+            .spawn(move || {
+                let status = query_default_terminal_status();
+                let _ = tx.send(DefaultTerminalResult {
+                    status,
+                    feedback: prev_feedback,
+                    is_error: prev_is_error,
+                });
+                wake();
+            });
+        self.default_terminal_rx = Some(rx);
+    }
+
+    fn run_default_terminal_action(&mut self, action: DefaultTerminalAction) {
+        if self.is_headless {
+            return;
+        }
+        match action {
+            DefaultTerminalAction::OpenWindowsSettings => {
+                if let Err(err) = open_windows_default_terminal_settings() {
+                    tracing::warn!(error = %err, "failed to open Windows developer settings");
+                    self.settings_state.default_terminal.feedback = Some("无法打开系统设置".into());
+                    self.settings_state.default_terminal.feedback_is_error = true;
+                }
+            }
+            DefaultTerminalAction::RefreshStatus => {
+                self.refresh_default_terminal_status_async();
+            }
+            DefaultTerminalAction::RegisterSparsePackage
+            | DefaultTerminalAction::UnregisterSparsePackage
+            | DefaultTerminalAction::SetAsDefault
+            | DefaultTerminalAction::RestoreDefault => {
+                if self.default_terminal_rx.is_some() {
+                    return;
+                }
+                self.settings_state.default_terminal.busy = true;
+                self.settings_state.default_terminal.feedback = None;
+                self.settings_state.default_terminal.feedback_is_error = false;
+
+                let (tx, rx) = mpsc::channel();
+                let wake = self.make_wake_fn();
+                let _ = std::thread::Builder::new()
+                    .name("lovely-defterm-op".into())
+                    .spawn(move || {
+                        let outcome = match action {
+                            DefaultTerminalAction::RegisterSparsePackage => {
+                                std::env::current_exe()
+                                    .map_err(lovely_win::WinError::Io)
+                                    .and_then(|exe| register_sparse_package(&exe))
+                                    .map(|()| "已注册到系统列表".to_string())
+                            }
+                            DefaultTerminalAction::UnregisterSparsePackage => {
+                                unregister_sparse_package().map(|()| "已从系统列表注销".to_string())
+                            }
+                            DefaultTerminalAction::SetAsDefault => std::env::current_exe()
+                                .map_err(lovely_win::WinError::Io)
+                                .and_then(|exe| set_as_default_terminal(&exe))
+                                .map(|()| "已设为默认终端".to_string()),
+                            DefaultTerminalAction::RestoreDefault => {
+                                restore_default_terminal().map(|()| "已恢复系统默认".to_string())
+                            }
+                            DefaultTerminalAction::OpenWindowsSettings
+                            | DefaultTerminalAction::RefreshStatus => Ok(String::new()),
+                        };
+
+                        let (feedback, is_error) = match outcome {
+                            Ok(msg) if !msg.is_empty() => (Some(msg), false),
+                            Ok(_) => (None, false),
+                            Err(err) => (Some(clean_default_terminal_error(&err)), true),
+                        };
+                        let status = query_default_terminal_status();
+                        let _ = tx.send(DefaultTerminalResult {
+                            status,
+                            feedback,
+                            is_error,
+                        });
+                        wake();
+                    });
+                self.default_terminal_rx = Some(rx);
+            }
+        }
+    }
+
+    fn drain_default_terminal_events(&mut self) -> bool {
+        let result = if let Some(ref rx) = self.default_terminal_rx {
+            match rx.try_recv() {
+                Ok(res) => Some(Some(res)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(mpsc::TryRecvError::Empty) => None,
+            }
+        } else {
+            None
+        };
+
+        let Some(maybe_res) = result else {
+            return false;
+        };
+        self.default_terminal_rx = None;
+        match maybe_res {
+            Some(res) => {
+                self.settings_state
+                    .set_default_terminal_status(DefaultTerminalViewStatus {
+                        developer_mode_enabled: res.status.developer_mode_enabled,
+                        console_host_available: res.status.console_host_available,
+                        sparse_package_registered: res.status.sparse_package_registered,
+                        com_registry_registered: res.status.com_registry_registered,
+                        is_active_default: res.status.is_active_default,
+                        busy: false,
+                        feedback: res.feedback,
+                        feedback_is_error: res.is_error,
+                    });
+            }
+            None => {
+                self.settings_state.default_terminal.busy = false;
+            }
+        }
+        true
+    }
+
+    // -----------------------------------------------------------------------
     // Background event draining (PTY, Config hot-reload, Desktop events)
     // -----------------------------------------------------------------------
 
@@ -2232,6 +2943,7 @@ impl LovelyApp {
 
         let overlay_open = self.palette_state.open
             || self.settings_state.open
+            || self.update_modal.open
             || self.ai_inline_state.open
             || self.search_state.open;
 
@@ -2325,6 +3037,7 @@ impl LovelyApp {
             KeyAction::OpenCommandPalette => {
                 self.settings_state.close();
                 self.gutter_menu_state.close();
+                self.update_modal.close();
                 self.palette_state.toggle();
             }
             KeyAction::OpenSearch => {
@@ -2358,6 +3071,7 @@ impl LovelyApp {
                 } else {
                     self.palette_state.close();
                     self.gutter_menu_state.close();
+                    self.update_modal.close();
                     self.settings_state.open_with(&self.config);
                 }
             }
@@ -2745,8 +3459,13 @@ impl LovelyApp {
                     }
                 }
                 TerminalPaneAction::ScrollDelta { pane_id, lines } => {
-                    if let Some(s) = self.sessions.get(&pane_id) {
-                        s.scroll_display(lines);
+                    if let Some(s) = self.sessions.get(&pane_id)
+                        && s.scroll_display(lines)
+                    {
+                        if let Some(vs) = self.view_states.get_mut(&pane_id) {
+                            vs.bump_revision();
+                        }
+                        ui.request_repaint();
                     }
                 }
                 TerminalPaneAction::StartSelection {
@@ -2758,6 +3477,10 @@ impl LovelyApp {
                 } => {
                     if let Some(s) = self.sessions.get(&pane_id) {
                         s.start_selection(row, col, ty, side);
+                        if let Some(vs) = self.view_states.get_mut(&pane_id) {
+                            vs.bump_revision();
+                        }
+                        ui.request_repaint();
                     }
                 }
                 TerminalPaneAction::UpdateSelection {
@@ -2768,6 +3491,10 @@ impl LovelyApp {
                 } => {
                     if let Some(s) = self.sessions.get(&pane_id) {
                         s.update_selection(row, col, side);
+                        if let Some(vs) = self.view_states.get_mut(&pane_id) {
+                            vs.bump_revision();
+                        }
+                        ui.request_repaint();
                     }
                 }
                 TerminalPaneAction::FinishSelection {
@@ -2782,10 +3509,18 @@ impl LovelyApp {
                         ui.copy_text(text);
                         self.show_toast("已复制", ToastTone::Success);
                     }
+                    if let Some(vs) = self.view_states.get_mut(&pane_id) {
+                        vs.bump_revision();
+                    }
+                    ui.request_repaint();
                 }
                 TerminalPaneAction::ClearSelection(pane_id) => {
                     if let Some(s) = self.sessions.get(&pane_id) {
                         s.clear_selection();
+                        if let Some(vs) = self.view_states.get_mut(&pane_id) {
+                            vs.bump_revision();
+                        }
+                        ui.request_repaint();
                     }
                 }
                 TerminalPaneAction::CopySelection(pane_id) => {
@@ -3288,6 +4023,10 @@ impl App for LovelyApp {
             if let Some(ref single) = self.desktop.single_instance {
                 let activations = single.poll_activations();
                 for act in activations {
+                    if is_com_handoff_invocation(&act.args) {
+                        app.focus_window_with_token(Window::MAIN, act.activation_token.as_deref());
+                        continue;
+                    }
                     let cwd_arg = act
                         .args
                         .iter()
@@ -3367,6 +4106,14 @@ impl App for LovelyApp {
         self.drain_font_discovery();
         self.drain_terminal_events();
         self.drain_ai_stream();
+        let _ = self.drain_updater_events();
+        let _ = self.drain_default_terminal_events();
+        let had_handoff = self.drain_handoff_events();
+
+        if !self.is_headless && (had_handoff || self.pending_focus_window) {
+            self.pending_focus_window = false;
+            app.focus_window(Window::MAIN);
+        }
 
         if app.windows().is_empty()
             && (self.force_quit
@@ -3399,11 +4146,26 @@ impl App for LovelyApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // Poll background channels first so theme/font/wallpaper changes take effect this frame.
+        // Poll background channels first so theme/font/wallpaper/updater/handoff changes take effect this frame.
         self.drain_config_events();
         self.drain_font_discovery();
         self.drain_terminal_events();
         self.drain_ai_stream();
+        if self.drain_updater_events() {
+            ui.request_repaint();
+        }
+        if self.drain_default_terminal_events() {
+            ui.request_repaint();
+        }
+        if self.drain_handoff_events() {
+            ui.request_repaint();
+        }
+        if self.update_check_rx.is_some()
+            || self.update_download_rx.is_some()
+            || self.default_terminal_rx.is_some()
+        {
+            ui.request_repaint_after(Duration::from_millis(80));
+        }
 
         // Sync live runtime font changes (arbitrary Windows system fonts) before measuring layout.
         self.sync_runtime_fonts(ui);
@@ -3467,6 +4229,7 @@ impl App for LovelyApp {
         let shortcut_consumed = self.handle_global_shortcuts(ui);
         let overlay_blocks_terminal = self.palette_state.open
             || self.settings_state.open
+            || self.update_modal.open
             || self.ai_inline_state.open
             || self.search_state.open
             || self.gutter_menu_state.open
@@ -3481,6 +4244,7 @@ impl App for LovelyApp {
         let scale = ui.scale_factor().max(0.5);
         let scrim_alpha = wallpaper_scrim_alpha(wp_cfg.opacity, self.palette.is_dark);
         let term_tint = with_alpha(self.tokens.terminal_bg, scrim_alpha);
+        let transparent_tint = Color::hex(0).alpha(0.0);
 
         let mut terminal_backdrop: Option<WallpaperBackdrop> = None;
         if window_wp {
@@ -3491,20 +4255,33 @@ impl App for LovelyApp {
                 .render_for_viewport(wp_w, wp_h, wp_cfg.fit, wp_cfg.blur, self.palette.terminal_bg)
                 .cloned()
             {
-                terminal_backdrop = Some(WallpaperBackdrop {
-                    rgba: Arc::clone(&rendered.rgba),
-                    width_px: rendered.width_px,
-                    height_px: rendered.height_px,
-                    origin_logical: (0.0, 0.0),
-                    scale,
-                    tint: term_tint,
-                    revision: rendered.revision,
-                });
                 self.wallpaper_window_job = Some(WallpaperPaintJob {
                     rendered,
                     origin_logical: (0.0, 0.0),
                     scale,
-                    overlay_tint: Color::hex(0).alpha(0.0),
+                    overlay_tint: transparent_tint,
+                });
+            }
+            if let Some(tinted) = self
+                .wallpaper_cache
+                .render_for_viewport_tinted(
+                    wp_w,
+                    wp_h,
+                    wp_cfg.fit,
+                    wp_cfg.blur,
+                    self.palette.terminal_bg,
+                    term_tint,
+                )
+                .cloned()
+            {
+                terminal_backdrop = Some(WallpaperBackdrop {
+                    rgba: Arc::clone(&tinted.rgba),
+                    width_px: tinted.width_px,
+                    height_px: tinted.height_px,
+                    origin_logical: (0.0, 0.0),
+                    scale,
+                    tint: transparent_tint,
+                    revision: tinted.revision,
                 });
             }
         } else if terminal_wp {
@@ -3524,25 +4301,32 @@ impl App for LovelyApp {
             };
             let wp_w = (vp_rect.w * scale).round().max(1.0) as u32;
             let wp_h = (vp_rect.h * scale).round().max(1.0) as u32;
-            if let Some(rendered) = self
+            if let Some(tinted) = self
                 .wallpaper_cache
-                .render_for_viewport(wp_w, wp_h, wp_cfg.fit, wp_cfg.blur, self.palette.terminal_bg)
+                .render_for_viewport_tinted(
+                    wp_w,
+                    wp_h,
+                    wp_cfg.fit,
+                    wp_cfg.blur,
+                    self.palette.terminal_bg,
+                    term_tint,
+                )
                 .cloned()
             {
                 terminal_backdrop = Some(WallpaperBackdrop {
-                    rgba: Arc::clone(&rendered.rgba),
-                    width_px: rendered.width_px,
-                    height_px: rendered.height_px,
+                    rgba: Arc::clone(&tinted.rgba),
+                    width_px: tinted.width_px,
+                    height_px: tinted.height_px,
                     origin_logical: (vp_rect.x, vp_rect.y),
                     scale,
-                    tint: term_tint,
-                    revision: rendered.revision,
+                    tint: transparent_tint,
+                    revision: tinted.revision,
                 });
                 self.wallpaper_viewport_job = Some(WallpaperPaintJob {
-                    rendered,
+                    rendered: tinted,
                     origin_logical: (vp_rect.x, vp_rect.y),
                     scale,
-                    overlay_tint: term_tint,
+                    overlay_tint: transparent_tint,
                 });
             }
         }
@@ -3554,12 +4338,18 @@ impl App for LovelyApp {
         let profile_summaries = self.profile_summaries();
         let snippet_tags = collect_snippet_tags(&self.cached_snippets);
         let statusbar_view = self.build_statusbar_view();
+        let version_badge = StatusbarVersionBadge {
+            current_version: CURRENT_VERSION.to_string(),
+            available_version: self.latest_release.as_ref().map(|r| r.version.clone()),
+            checking: self.update_check_rx.is_some(),
+        };
 
         let mut titlebar_actions = Vec::new();
         let mut sidebar_actions = Vec::new();
         let mut split_actions = Vec::new();
         let mut pane_actions = Vec::new();
         let mut statusbar_actions = Vec::new();
+        let mut open_update_clicked = false;
         let mut measured_vp_rect: Option<Rect> = None;
 
         self.paint_jobs.clear();
@@ -3789,7 +4579,14 @@ impl App for LovelyApp {
                         measured_vp_rect = Some(vp_resp.rect());
                     });
 
-                statusbar_actions = render_statusbar(ui, &statusbar_view, &frame_tokens);
+                let (sb_acts, open_upd) = render_statusbar_with_version(
+                    ui,
+                    &statusbar_view,
+                    Some(&version_badge),
+                    &frame_tokens,
+                );
+                statusbar_actions = sb_acts;
+                open_update_clicked = open_upd;
             });
         });
 
@@ -3832,6 +4629,7 @@ impl App for LovelyApp {
             &self.tokens,
             settings_ctx,
         );
+        let update_modal_action = render_update_modal(ui, &mut self.update_modal, &self.tokens);
 
         let before_theme_id = self.config.appearance.theme_id.clone();
         let before_font_key = font_key_for(&self.config);
@@ -3866,6 +4664,31 @@ impl App for LovelyApp {
                     self.pending_ai_test_rx = Some(self.ai_client.test_connection(&ai_cfg, wake));
                 }
             }
+        }
+        if open_update_clicked || self.settings_state.take_check_updates_requested() {
+            self.open_update_dialog();
+            ui.request_repaint();
+        }
+        if let Some(dt_act) = self.settings_state.take_default_terminal_action() {
+            self.run_default_terminal_action(dt_act);
+            ui.request_repaint();
+        }
+        if self.settings_state.open {
+            if !self.is_headless
+                && self.settings_state.active_tab == SettingsTab::Desktop
+                && (!self.default_terminal_status_loaded
+                    || self.last_settings_tab != SettingsTab::Desktop)
+            {
+                self.default_terminal_status_loaded = true;
+                self.refresh_default_terminal_status_async();
+            }
+            self.last_settings_tab = self.settings_state.active_tab;
+        } else {
+            self.default_terminal_status_loaded = false;
+        }
+        if let Some(upd_act) = update_modal_action {
+            self.handle_update_modal_action(ui, upd_act);
+            ui.request_repaint();
         }
 
         // If any action updated theme, fonts, wallpaper, backdrop material, opacity, pane dim,
@@ -4047,6 +4870,21 @@ fn is_raw_shell_exe_title(s: &str) -> bool {
         && matches!(lower.as_bytes()[2], b'\\' | b'/'))
         || lower.starts_with(r"\\?\");
     starts_with_win_path && (lower.contains(".exe ") || lower.contains(".exe\""))
+}
+
+fn clean_default_terminal_error(err: &lovely_win::WinError) -> String {
+    let raw = err.to_string();
+    let trimmed = raw
+        .strip_prefix("默认终端操作失败: ")
+        .or_else(|| raw.strip_prefix("默认终端操作失败："))
+        .or_else(|| raw.strip_prefix("无法打开目标: "))
+        .unwrap_or(&raw)
+        .trim();
+    if trimmed.is_empty() {
+        "操作失败".into()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn font_key_for(config: &AppConfig) -> (String, String, String) {

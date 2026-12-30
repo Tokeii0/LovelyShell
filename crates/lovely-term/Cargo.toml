@@ -19,3 +19,9 @@ tracing.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
 vte.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }

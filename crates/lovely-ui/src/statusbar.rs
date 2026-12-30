@@ -1,20 +1,33 @@
 //! Crisp 26px bottom status bar displaying CWD, Git status, active Shell profile,
 //! last OSC 133 command status / AI diagnosis shortcut, active mode pills, dimensions, and encoding.
 
-use cpui::{Align, IconName, Side, Ui};
+use cpui::{Align, CursorIcon, IconName, Side, Ui};
 
-use crate::model::{LastCommandStatus, StatusbarAction, StatusbarView};
+use crate::model::{LastCommandStatus, StatusbarAction, StatusbarVersionBadge, StatusbarView};
 use crate::sidebar::shell_kind_icon;
 use crate::theme_bridge::UiTokens;
 use crate::widgets::{hairline_divider, status_dot};
 
-/// Render the 26px bottom status bar.
+/// Render the 26px bottom status bar (without version badge).
 pub fn render_statusbar(
     ui: &mut Ui<'_>,
     view: &StatusbarView,
     tokens: &UiTokens,
 ) -> Vec<StatusbarAction> {
+    render_statusbar_with_version(ui, view, None, tokens).0
+}
+
+/// Render the 26px bottom status bar with an optional far-right version / update availability pill.
+///
+/// Returns `(actions, open_update_clicked)`.
+pub fn render_statusbar_with_version(
+    ui: &mut Ui<'_>,
+    view: &StatusbarView,
+    version: Option<&StatusbarVersionBadge>,
+    tokens: &UiTokens,
+) -> (Vec<StatusbarAction>, bool) {
     let mut actions = Vec::new();
+    let mut open_update_clicked = false;
 
     ui.column()
         .w_fill()
@@ -191,10 +204,92 @@ pub fn render_statusbar(
                         .mono()
                         .text_size(11)
                         .text_color(tokens.fg_muted);
+
+                    if let Some(ver) = version
+                        && render_version_badge(ui, ver, tokens)
+                    {
+                        open_update_clicked = true;
+                    }
                 });
         });
 
-    actions
+    (actions, open_update_clicked)
+}
+
+fn format_version_tag(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        "v0.0.0".into()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+fn render_version_badge(
+    ui: &mut Ui<'_>,
+    badge: &StatusbarVersionBadge,
+    tokens: &UiTokens,
+) -> bool {
+    if let Some(ref avail) = badge.available_version
+        && !avail.trim().is_empty()
+    {
+        let tag = format_version_tag(avail);
+        let tip = format!("发现新版本 {tag}");
+        let (_, resp) = ui
+            .row()
+            .h(19)
+            .px(6)
+            .gap(4)
+            .items_center()
+            .rounded(tokens.radius_sm)
+            .bg(tokens.accent_soft)
+            .border(1, tokens.border_focus.alpha(0.65))
+            .hover(|s| s.bg(tokens.active_bg))
+            .children_with_response(|ui| {
+                ui.icon(IconName::Download)
+                    .size(11)
+                    .text_color(tokens.accent);
+                ui.text(&tag)
+                    .mono()
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(tokens.accent);
+            });
+        ui.tooltip(&resp, &tip);
+        if resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        return resp.clicked();
+    }
+
+    let cur_tag = format_version_tag(&badge.current_version);
+    let tip = if badge.checking {
+        "正在检查更新"
+    } else {
+        "检查更新"
+    };
+    let (_, resp) = ui
+        .row()
+        .h(19)
+        .px(5)
+        .gap(4)
+        .items_center()
+        .rounded(tokens.radius_sm)
+        .hover(|s| s.bg(tokens.hover_bg))
+        .children_with_response(|ui| {
+            if badge.checking {
+                ui.spinner().size(10);
+            }
+            ui.text(&cur_tag)
+                .mono()
+                .text_size(11.5)
+                .text_color(tokens.fg_muted);
+        });
+    ui.tooltip(&resp, tip);
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    resp.clicked()
 }
 
 fn render_last_command_status(

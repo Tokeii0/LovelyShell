@@ -297,6 +297,14 @@ pub struct StatusbarView {
     pub toast_text: Option<String>,
 }
 
+/// Optional version & update availability badge shown at the far bottom-right of the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusbarVersionBadge {
+    pub current_version: String,
+    pub available_version: Option<String>,
+    pub checking: bool,
+}
+
 /// Actions emitted by the bottom status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusbarAction {
@@ -486,6 +494,94 @@ pub enum OverlayAction {
         command_id: u64,
     },
     GutterClose,
+}
+
+/// Lifecycle phase of the in-app GitHub Releases auto-updater modal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateModalPhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        notes: String,
+        html_url: String,
+        size_bytes: u64,
+    },
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        version: String,
+    },
+    ReadyToInstall {
+        version: String,
+    },
+    Error(String),
+}
+
+/// Stateful backing data for the software update modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateModalState {
+    pub open: bool,
+    pub current_version: String,
+    pub phase: UpdateModalPhase,
+}
+
+impl UpdateModalState {
+    pub fn new(current_version: impl Into<String>) -> Self {
+        Self {
+            open: false,
+            current_version: current_version.into(),
+            phase: UpdateModalPhase::Idle,
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+/// Actions emitted by the software update modal (`inline_overlays::render_update_modal`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateModalAction {
+    CheckNow,
+    Download,
+    CancelDownload,
+    InstallAndRestart,
+    OpenReleasePage(String),
+    Close,
+}
+
+/// Decoupled view status for Windows 11 Default Terminal registration and delegation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultTerminalViewStatus {
+    pub developer_mode_enabled: bool,
+    pub console_host_available: bool,
+    pub sparse_package_registered: bool,
+    pub com_registry_registered: bool,
+    pub is_active_default: bool,
+    pub busy: bool,
+    pub feedback: Option<String>,
+    pub feedback_is_error: bool,
+}
+
+/// Actions emitted by the Settings -> Desktop -> Default Terminal section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultTerminalAction {
+    RegisterSparsePackage,
+    UnregisterSparsePackage,
+    SetAsDefault,
+    RestoreDefault,
+    OpenWindowsSettings,
+    RefreshStatus,
 }
 
 // ---------------------------------------------------------------------------

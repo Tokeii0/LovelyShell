@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener, WindowSize};
@@ -27,7 +27,7 @@ use lovely_config::{
     CursorStyle as ConfigCursorStyle, LogHighlightRule, PromptConfig, ShellProfile, ThemePalette,
     theme_mist_dusk,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::highlight::LogHighlighter;
@@ -44,6 +44,64 @@ use crate::split::PaneId;
 /// Minimum allowed terminal dimensions (alacritty_terminal panics below 2 cols / 1 row).
 const MIN_COLS: usize = 2;
 const MIN_ROWS: usize = 1;
+
+/// Default dimensions used when an externally handed-off ConPTY omits initial rows/cols (`0`).
+#[cfg(windows)]
+const DEFAULT_HANDOFF_COLS: u16 = 120;
+#[cfg(windows)]
+const DEFAULT_HANDOFF_ROWS: u16 = 30;
+
+/// ConPTY signal pipe opcode: show (`1`) or hide (`0`) the hosted pseudo-console window.
+/// Wire layout: `[1u16, show_u16]` (4 bytes little-endian).
+pub const PTY_SIGNAL_SHOWHIDE_WINDOW: u16 = 1;
+
+/// ConPTY signal pipe opcode: resize the hosted pseudo-console viewport.
+/// Wire layout: `[8u16, cols_u16, rows_u16]` (6 bytes little-endian).
+pub const PTY_SIGNAL_RESIZE_WINDOW: u16 = 8;
+
+/// Encode a 4-byte little-endian `PTY_SIGNAL_SHOWHIDE_WINDOW` packet (`[1u16, show]`).
+#[inline]
+pub fn encode_pty_signal_showhide(show: bool) -> [u8; 4] {
+    let mut buf = [0u8; 4];
+    buf[0..2].copy_from_slice(&PTY_SIGNAL_SHOWHIDE_WINDOW.to_le_bytes());
+    buf[2..4].copy_from_slice(&u16::from(show).to_le_bytes());
+    buf
+}
+
+/// Encode a 6-byte little-endian `PTY_SIGNAL_RESIZE_WINDOW` packet (`[8u16, cols, rows]`).
+#[inline]
+pub fn encode_pty_signal_resize(cols: u16, rows: u16) -> [u8; 6] {
+    let mut buf = [0u8; 6];
+    buf[0..2].copy_from_slice(&PTY_SIGNAL_RESIZE_WINDOW.to_le_bytes());
+    buf[2..4].copy_from_slice(&cols.to_le_bytes());
+    buf[4..6].copy_from_slice(&rows.to_le_bytes());
+    buf
+}
+
+/// Externally created Windows ConPTY handles handed off via COM `ITerminalHandoff`
+/// (Windows 11 Default Terminal delegation).
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct AttachedConPtyHandles {
+    /// Write end of the ConPTY stdin pipe (keystrokes / VT replies -> `OpenConsole.exe`).
+    pub term_in_write: std::fs::File,
+    /// Read end of the ConPTY stdout pipe (`OpenConsole.exe` VT output -> LovelyShell).
+    pub term_out_read: std::fs::File,
+    /// Write end of the ConPTY signal pipe (`PTY_SIGNAL_SHOWHIDE_WINDOW` / `PTY_SIGNAL_RESIZE_WINDOW`).
+    pub signal_write: std::fs::File,
+    /// `\Device\ConDrv\Reference` handle; closing it notifies `OpenConsole.exe` to tear down.
+    pub reference: std::os::windows::io::OwnedHandle,
+    /// Optional `OpenConsole.exe` server process handle.
+    pub server_proc: Option<std::os::windows::io::OwnedHandle>,
+    /// Optional client console process handle (e.g., `cmd.exe`, `powershell.exe`).
+    pub client_proc: Option<std::os::windows::io::OwnedHandle>,
+    /// Optional initial window title from `TERMINAL_STARTUP_INFO::pszTitle`.
+    pub title: Option<String>,
+    /// Initial terminal width in columns (`0` defaults to `120`).
+    pub initial_cols: u16,
+    /// Initial terminal height in rows (`0` defaults to `30`).
+    pub initial_rows: u16,
+}
 
 /// Events pushed to the UI wakeup callback from the background PTY thread (never under lock).
 #[derive(Debug, Clone)]
@@ -217,12 +275,132 @@ struct SessionInner {
     search: SearchState,
     highlighter: LogHighlighter,
     log_highlight_enabled: bool,
+    highlight_line_buf: String,
+    highlight_col_map: Vec<usize>,
+}
+
+struct WriterShutdownSignal {
+    shutdown: AtomicBool,
+    closed: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl WriterShutdownSignal {
+    fn new() -> Self {
+        Self {
+            shutdown: AtomicBool::new(false),
+            closed: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    fn mark_closed(&self) {
+        *self.closed.lock() = true;
+        self.cvar.notify_all();
+    }
+
+    fn wait_closed_timeout(&self, timeout: Duration) {
+        let mut closed = self.closed.lock();
+        if !*closed {
+            let _ = self.cvar.wait_for(&mut closed, timeout);
+        }
+    }
+}
+
+enum LivePtyBackend {
+    PortablePty {
+        master: Option<Box<dyn MasterPty + Send>>,
+        killer: Box<dyn ChildKiller + Send + Sync>,
+    },
+    #[cfg(windows)]
+    AttachedConPty {
+        signal_write: Option<std::fs::File>,
+        reference: Option<std::os::windows::io::OwnedHandle>,
+        server_proc: Option<Arc<std::os::windows::io::OwnedHandle>>,
+        client_proc: Option<Arc<std::os::windows::io::OwnedHandle>>,
+    },
+}
+
+impl LivePtyBackend {
+    fn resize(&mut self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
+        match self {
+            Self::PortablePty { master, .. } => {
+                if let Some(master) = master {
+                    let _ = master.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: cell_width,
+                        pixel_height: cell_height,
+                    });
+                }
+            }
+            #[cfg(windows)]
+            Self::AttachedConPty { signal_write, .. } => {
+                if let Some(signal) = signal_write
+                    && let Err(err) = write_pty_signal_resize(signal, cols, rows)
+                {
+                    tracing::debug!(
+                        error = %err,
+                        cols,
+                        rows,
+                        "failed to send ConPTY resize signal"
+                    );
+                }
+            }
+        }
+    }
+}
+
+enum PtyExitMonitor {
+    PortablePty(Box<dyn portable_pty::Child + Send + Sync>),
+    #[cfg(windows)]
+    AttachedConPty {
+        server_proc: Option<Arc<std::os::windows::io::OwnedHandle>>,
+        client_proc: Option<Arc<std::os::windows::io::OwnedHandle>>,
+    },
+}
+
+impl PtyExitMonitor {
+    fn collect_exit_code(&mut self) -> Option<u32> {
+        match self {
+            Self::PortablePty(child) => child
+                .try_wait()
+                .ok()
+                .flatten()
+                .or_else(|| child.wait().ok())
+                .map(|st| st.exit_code()),
+            #[cfg(windows)]
+            Self::AttachedConPty {
+                server_proc,
+                client_proc,
+            } => {
+                if let Some(client) = client_proc.as_ref() {
+                    if let Some(code) = poll_process_exit_code(client) {
+                        return Some(code);
+                    }
+                    if let Some(code) = wait_process_exit_code(client, 150) {
+                        return Some(code);
+                    }
+                }
+                if let Some(server) = server_proc.as_ref()
+                    && let Some(code) = poll_process_exit_code(server)
+                {
+                    return Some(code);
+                }
+                None
+            }
+        }
+    }
 }
 
 struct LivePty {
-    master: Option<Box<dyn MasterPty + Send>>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
-    writer_tx: mpsc::Sender<WriterMsg>,
+    backend: LivePtyBackend,
+    writer_tx: Option<mpsc::Sender<WriterMsg>>,
+    writer_signal: Arc<WriterShutdownSignal>,
     reader_join: Option<JoinHandle<()>>,
     writer_join: Option<JoinHandle<()>>,
 }
@@ -302,6 +480,96 @@ impl TerminalSession {
         Self::spawn_with_launch(pane_id, launch, cols, rows, options, wakeup_cb)
     }
 
+    /// Attach to an externally delegated Windows ConPTY pipe pair (Windows 11 Default Terminal
+    /// `ITerminalHandoff` handoff), allocating a fresh [`PaneId`].
+    ///
+    /// Parameter style matches [`Self::spawn`]. When `handles.initial_cols` or
+    /// `handles.initial_rows` is `0`, falls back to `120 × 30` (clamped to `MIN_COLS` /
+    /// `MIN_ROWS`), and immediately emits `PTY_SIGNAL_SHOWHIDE_WINDOW(show=true)` followed by
+    /// `PTY_SIGNAL_RESIZE_WINDOW(cols, rows)` on `handles.signal_write`.
+    #[cfg(windows)]
+    pub fn attach_handoff(
+        handles: AttachedConPtyHandles,
+        options: SessionOptions,
+        wakeup_cb: TermWakeupCallback,
+    ) -> anyhow::Result<Self> {
+        Self::attach_handoff_with_id(PaneId::new(), handles, options, wakeup_cb)
+    }
+
+    /// Attach to an externally delegated Windows ConPTY pipe pair reusing a specific [`PaneId`].
+    ///
+    /// Parameter style matches [`Self::spawn_with_id`]. Immediately writes
+    /// `PTY_SIGNAL_SHOWHIDE_WINDOW(show=true)` and `PTY_SIGNAL_RESIZE_WINDOW(cols, rows)` to
+    /// `handles.signal_write`, initializes the session title from `handles.title` if non-empty,
+    /// and wires `handles.term_in_write` / `handles.term_out_read` into the full VTE / OSC /
+    /// search / log-highlight pipeline.
+    #[cfg(windows)]
+    pub fn attach_handoff_with_id(
+        pane_id: PaneId,
+        handles: AttachedConPtyHandles,
+        options: SessionOptions,
+        wakeup_cb: TermWakeupCallback,
+    ) -> anyhow::Result<Self> {
+        let AttachedConPtyHandles {
+            term_in_write,
+            term_out_read,
+            mut signal_write,
+            reference,
+            server_proc,
+            client_proc,
+            title,
+            initial_cols,
+            initial_rows,
+        } = handles;
+
+        let cols = if initial_cols == 0 {
+            DEFAULT_HANDOFF_COLS
+        } else {
+            initial_cols
+        };
+        let rows = if initial_rows == 0 {
+            DEFAULT_HANDOFF_ROWS
+        } else {
+            initial_rows
+        };
+        let dims = TermDims::new(cols, rows);
+
+        // Immediately inform `OpenConsole.exe` that the hosted terminal is visible and sized.
+        write_pty_signal_showhide(&mut signal_write, true)
+            .context("failed to send initial PTY_SIGNAL_SHOWHIDE_WINDOW")?;
+        write_pty_signal_resize(&mut signal_write, dims.columns as u16, dims.screen_lines as u16)
+            .context("failed to send initial PTY_SIGNAL_RESIZE_WINDOW")?;
+        let _ = signal_write.flush();
+
+        let initial_title = title.filter(|t| !t.trim().is_empty());
+        let server_arc = server_proc.map(Arc::new);
+        let client_arc = client_proc.map(Arc::new);
+
+        let backend = LivePtyBackend::AttachedConPty {
+            signal_write: Some(signal_write),
+            reference: Some(reference),
+            server_proc: server_arc.clone(),
+            client_proc: client_arc.clone(),
+        };
+        let exit_monitor = PtyExitMonitor::AttachedConPty {
+            server_proc: server_arc,
+            client_proc: client_arc,
+        };
+
+        Ok(Self::from_live_parts(
+            pane_id,
+            dims,
+            options,
+            initial_title,
+            None,
+            Box::new(term_out_read),
+            Box::new(term_in_write),
+            backend,
+            exit_monitor,
+            wakeup_cb,
+        ))
+    }
+
     fn spawn_with_launch(
         pane_id: PaneId,
         launch: LaunchSpec,
@@ -350,15 +618,50 @@ impl TerminalSession {
             .take_writer()
             .context("failed to take PTY writer")?;
 
+        let backend = LivePtyBackend::PortablePty {
+            master: Some(pair.master),
+            killer,
+        };
+        let exit_monitor = PtyExitMonitor::PortablePty(child);
+
+        Ok(Self::from_live_parts(
+            pane_id,
+            dims,
+            options,
+            None,
+            launch.cwd,
+            reader,
+            writer,
+            backend,
+            exit_monitor,
+            wakeup_cb,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_live_parts(
+        pane_id: PaneId,
+        dims: TermDims,
+        options: SessionOptions,
+        initial_title: Option<String>,
+        initial_cwd: Option<String>,
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        backend: LivePtyBackend,
+        exit_monitor: PtyExitMonitor,
+        wakeup_cb: TermWakeupCallback,
+    ) -> Self {
         let (writer_tx, writer_rx) = mpsc::channel::<WriterMsg>();
+        let writer_signal = Arc::new(WriterShutdownSignal::new());
+        let writer_signal_thread = Arc::clone(&writer_signal);
         let writer_join = thread::Builder::new()
             .name(format!("lovely-pty-writer-{}", &pane_id.0.to_string()[..8]))
-            .spawn(move || run_pty_writer(writer, writer_rx))
+            .spawn(move || run_pty_writer(writer, writer_rx, writer_signal_thread))
             .ok();
 
         let meta = SessionSharedMeta {
             theme: Arc::new(RwLock::new(options.theme.clone())),
-            title: Arc::new(RwLock::new(None)),
+            title: Arc::new(RwLock::new(initial_title)),
             window_size: Arc::new(RwLock::new(WindowSize {
                 num_lines: dims.screen_lines as u16,
                 num_cols: dims.columns as u16,
@@ -375,7 +678,7 @@ impl TerminalSession {
         };
 
         let mut tracker = CommandTracker::new(options.scrollback_lines);
-        tracker.set_initial_cwd(launch.cwd.clone());
+        tracker.set_initial_cwd(initial_cwd);
 
         let term_config = to_alacritty_config(&options);
         let term = Term::new(term_config, &dims, listener);
@@ -388,6 +691,8 @@ impl TerminalSession {
             search: SearchState::new(),
             highlighter: LogHighlighter::new(&options.log_highlights),
             log_highlight_enabled: options.log_highlight_enabled,
+            highlight_line_buf: String::new(),
+            highlight_col_map: Vec::new(),
         }));
 
         let revision = Arc::new(AtomicU64::new(1));
@@ -407,7 +712,7 @@ impl TerminalSession {
                 run_pty_reader(
                     pane_id,
                     reader,
-                    child,
+                    exit_monitor,
                     reader_inner,
                     reader_meta,
                     reader_rev,
@@ -418,15 +723,15 @@ impl TerminalSession {
             })
             .ok();
 
-        Ok(Self {
+        Self {
             pane_id,
             inner,
             meta,
             writer_tx: Some(writer_tx.clone()),
             live: Mutex::new(Some(LivePty {
-                master: Some(pair.master),
-                killer,
-                writer_tx,
+                backend,
+                writer_tx: Some(writer_tx),
+                writer_signal,
                 reader_join,
                 writer_join,
             })),
@@ -435,7 +740,7 @@ impl TerminalSession {
             exited,
             exit_code,
             headless_written: Arc::new(Mutex::new(Vec::new())),
-        })
+        }
     }
 
     /// Create a deterministic headless terminal session (no ConPTY / shell spawned).
@@ -483,6 +788,8 @@ impl TerminalSession {
             search: SearchState::new(),
             highlighter: LogHighlighter::new(&options.log_highlights),
             log_highlight_enabled: options.log_highlight_enabled,
+            highlight_line_buf: String::new(),
+            highlight_col_map: Vec::new(),
         }));
 
         Self {
@@ -637,21 +944,19 @@ impl TerminalSession {
                 search.recompute(term);
             }
         }
-        {
+        let (cell_width, cell_height) = {
             let mut ws = self.meta.window_size.write();
             ws.num_cols = dims.columns as u16;
             ws.num_lines = dims.screen_lines as u16;
-        }
-        if let Some(ref live) = *self.live.lock()
-            && let Some(ref master) = live.master
-        {
-            let ws = *self.meta.window_size.read();
-            let _ = master.resize(PtySize {
-                rows: dims.screen_lines as u16,
-                cols: dims.columns as u16,
-                pixel_width: ws.cell_width,
-                pixel_height: ws.cell_height,
-            });
+            (ws.cell_width, ws.cell_height)
+        };
+        if let Some(ref mut live) = *self.live.lock() {
+            live.backend.resize(
+                dims.columns as u16,
+                dims.screen_lines as u16,
+                cell_width,
+                cell_height,
+            );
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
@@ -676,32 +981,92 @@ impl TerminalSession {
     }
 
     /// Scroll display (`delta_lines > 0` scrolls UP into history; `< 0` scrolls DOWN).
-    pub fn scroll_display(&self, delta_lines: i32) {
-        self.inner
-            .lock()
-            .term
-            .scroll_display(Scroll::Delta(delta_lines));
-        self.revision.fetch_add(1, Ordering::Relaxed);
+    ///
+    /// Returns `true` and bumps revision only when `display_offset` actually changes.
+    pub fn scroll_display(&self, delta_lines: i32) -> bool {
+        if delta_lines == 0 {
+            return false;
+        }
+        let changed = {
+            let mut inner = self.inner.lock();
+            let before = inner.term.grid().display_offset();
+            inner.term.scroll_display(Scroll::Delta(delta_lines));
+            inner.term.grid().display_offset() != before
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    /// Jump directly to an exact scrollback `display_offset` (`0` = live bottom,
+    /// `history_size` = topmost scrollback line), clamping safely to `0..=history_size`.
+    ///
+    /// Returns `true` and bumps revision only when `display_offset` actually changes.
+    pub fn scroll_to_display_offset(&self, offset: usize) -> bool {
+        let changed = {
+            let mut inner = self.inner.lock();
+            let history = inner.term.grid().history_size();
+            let clamped = offset.min(history).min(i32::MAX as usize);
+            let before = inner.term.grid().display_offset();
+            let delta = clamped as i32 - before as i32;
+            if delta != 0 {
+                inner.term.scroll_display(Scroll::Delta(delta));
+            }
+            inner.term.grid().display_offset() != before
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
     }
 
     pub fn scroll_page_up(&self) {
-        self.inner.lock().term.scroll_display(Scroll::PageUp);
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        let changed = {
+            let mut inner = self.inner.lock();
+            let before = inner.term.grid().display_offset();
+            inner.term.scroll_display(Scroll::PageUp);
+            inner.term.grid().display_offset() != before
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn scroll_page_down(&self) {
-        self.inner.lock().term.scroll_display(Scroll::PageDown);
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        let changed = {
+            let mut inner = self.inner.lock();
+            let before = inner.term.grid().display_offset();
+            inner.term.scroll_display(Scroll::PageDown);
+            inner.term.grid().display_offset() != before
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn scroll_to_top(&self) {
-        self.inner.lock().term.scroll_display(Scroll::Top);
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        let changed = {
+            let mut inner = self.inner.lock();
+            let before = inner.term.grid().display_offset();
+            inner.term.scroll_display(Scroll::Top);
+            inner.term.grid().display_offset() != before
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn scroll_to_bottom(&self) {
-        self.inner.lock().term.scroll_display(Scroll::Bottom);
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        let changed = {
+            let mut inner = self.inner.lock();
+            let before = inner.term.grid().display_offset();
+            inner.term.scroll_display(Scroll::Bottom);
+            inner.term.grid().display_offset() != before
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Start text selection at viewport `(row, col)`.
@@ -928,6 +1293,7 @@ impl TerminalSession {
         let selection = content.selection;
         let colors = content.colors;
         let cursor_raw = content.cursor;
+        let search_active = inner.search.is_active() && !inner.search.matches.is_empty();
 
         let mut cells = vec![RenderCell::default(); rows * cols];
 
@@ -940,12 +1306,17 @@ impl TerminalSession {
             }
 
             let cell = indexed.cell;
-            let selected = selection
-                .as_ref()
-                .is_some_and(|sel| sel.contains_cell(&indexed, cursor_raw.point, cursor_raw.shape));
-            let (search_match, search_current) = inner
-                .search
-                .cell_match_state(indexed.point.line.0, indexed.point.column.0);
+            let selected = match selection {
+                Some(ref sel) => sel.contains_cell(&indexed, cursor_raw.point, cursor_raw.shape),
+                None => false,
+            };
+            let (search_match, search_current) = if search_active {
+                inner
+                    .search
+                    .cell_match_state(indexed.point.line.0, indexed.point.column.0)
+            } else {
+                (false, false)
+            };
 
             let out = &mut cells[vp.line * cols + vp.column.0];
             out.c = cell.c;
@@ -960,13 +1331,22 @@ impl TerminalSession {
             out.search_current = search_current;
         }
 
-        // Apply live log highlighting ONLY on primary screen (never pollute full-screen TUIs!).
+        // Apply live log highlighting ONLY on primary screen (never pollute full-screen TUIs!),
+        // reusing `SessionInner` scratch buffers for zero per-row heap allocations.
         if !mode.alt_screen && inner.log_highlight_enabled && !inner.highlighter.is_empty() {
+            let SessionInner {
+                ref highlighter,
+                ref mut highlight_line_buf,
+                ref mut highlight_col_map,
+                ..
+            } = *inner;
             for r in 0..rows {
                 let start = r * cols;
-                inner
-                    .highlighter
-                    .highlight_row_cells(&mut cells[start..start + cols]);
+                highlighter.highlight_row_cells_with_scratch(
+                    &mut cells[start..start + cols],
+                    highlight_line_buf,
+                    highlight_col_map,
+                );
             }
         }
 
@@ -1069,16 +1449,56 @@ impl Drop for TerminalSession {
 }
 
 /// Deadlock-free Windows ConPTY shutdown sequence (see `docs/TERM_API.md` §2.2):
-/// 1. Tell writer thread to drop `Box<dyn Write>` (closes `conin`).
-/// 2. Kill child process (ignoring `portable-pty 0.9.0` `WinChildKiller::kill()` inverted `os error 0` bug).
-/// 3. Drop `master` (`ClosePseudoConsole`) WHILE reader thread is STILL draining `conout`!
-/// 4. Reader sees EOF (`Ok(0)`) and exits cleanly; join both threads.
+/// 1. Signal writer thread to drop `Box<dyn Write>` (closes `conin` / `term_in_write`) and wait
+///    briefly for the write handle to close.
+/// 2. For `PortablePty`: kill child (ignoring `portable-pty 0.9.0`'s inverted `os error 0` bug)
+///    and drop `master` (`ClosePseudoConsole`) WHILE reader thread is STILL draining `conout`.
+///    For `AttachedConPty`: drop `reference` (`\Device\ConDrv\Reference`) and `signal_write`
+///    WHILE reader thread is STILL draining `term_out_read`, then verify/terminate `server_proc` /
+///    `client_proc` if still hung after a short grace period.
+/// 3. Reader sees EOF (`Ok(0)`) and exits cleanly; join both threads.
 fn teardown_live_pty(mut live: LivePty, join_threads: bool) {
-    let _ = live.writer_tx.send(WriterMsg::Shutdown);
-    // Ignore inverted error return from `portable-pty 0.9.0`'s `WinChildKiller::kill()`.
-    let _ = live.killer.kill();
-    // Drop `ConPtyMasterPty` -> `ClosePseudoConsole` while reader thread is STILL running!
-    drop(live.master.take());
+    live.writer_signal.request_shutdown();
+    if let Some(tx) = live.writer_tx.take() {
+        let _ = tx.send(WriterMsg::Shutdown);
+        drop(tx);
+    }
+    live.writer_signal
+        .wait_closed_timeout(Duration::from_millis(50));
+
+    match &mut live.backend {
+        LivePtyBackend::PortablePty { master, killer } => {
+            // Ignore inverted error return from `portable-pty 0.9.0`'s `WinChildKiller::kill()`.
+            let _ = killer.kill();
+            // Drop `ConPtyMasterPty` -> `ClosePseudoConsole` while reader thread is STILL running!
+            drop(master.take());
+        }
+        #[cfg(windows)]
+        LivePtyBackend::AttachedConPty {
+            signal_write,
+            reference,
+            server_proc,
+            client_proc,
+        } => {
+            // Close ConDrv reference & signal pipe while reader thread is STILL draining `term_out_read`.
+            drop(reference.take());
+            drop(signal_write.take());
+
+            if let Some(server) = server_proc.as_ref()
+                && !wait_process_exited(server, 300)
+            {
+                terminate_process_if_running(server, 1);
+            }
+            if let Some(client) = client_proc.as_ref() {
+                let grace_ms = if server_proc.is_some() { 100 } else { 150 };
+                if !wait_process_exited(client, grace_ms) {
+                    terminate_process_if_running(client, 1);
+                }
+            }
+            drop(server_proc.take());
+            drop(client_proc.take());
+        }
+    }
 
     if join_threads {
         if let Some(w) = live.writer_join.take() {
@@ -1090,8 +1510,15 @@ fn teardown_live_pty(mut live: LivePty, join_threads: bool) {
     }
 }
 
-fn run_pty_writer(mut writer: Box<dyn Write + Send>, rx: mpsc::Receiver<WriterMsg>) {
+fn run_pty_writer(
+    mut writer: Box<dyn Write + Send>,
+    rx: mpsc::Receiver<WriterMsg>,
+    signal: Arc<WriterShutdownSignal>,
+) {
     while let Ok(msg) = rx.recv() {
+        if signal.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         match msg {
             WriterMsg::Bytes(bytes) => {
                 if writer.write_all(&bytes).is_err() {
@@ -1104,14 +1531,16 @@ fn run_pty_writer(mut writer: Box<dyn Write + Send>, rx: mpsc::Receiver<WriterMs
             WriterMsg::Shutdown => break,
         }
     }
-    // `writer` drops here, closing `conin`.
+    // Close `conin` / `term_in_write` BEFORE waking teardown!
+    drop(writer);
+    signal.mark_closed();
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_pty_reader(
     pane_id: PaneId,
     mut reader: Box<dyn Read + Send>,
-    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    mut exit_monitor: PtyExitMonitor,
     inner: Arc<Mutex<SessionInner>>,
     meta: SessionSharedMeta,
     revision: Arc<AtomicU64>,
@@ -1135,12 +1564,7 @@ fn run_pty_reader(
     }
 
     // Collect child exit code without hanging indefinitely if process already vanished.
-    let code = child
-        .try_wait()
-        .ok()
-        .flatten()
-        .or_else(|| child.wait().ok())
-        .map(|st| st.exit_code());
+    let code = exit_monitor.collect_exit_code();
     *exit_code_slot.lock() = code;
     exited.store(true, Ordering::Release);
     revision.fetch_add(1, Ordering::Relaxed);
@@ -1148,6 +1572,107 @@ fn run_pty_reader(
         pane_id,
         exit_code: code,
     });
+}
+
+#[cfg(windows)]
+fn write_pty_signal_showhide(signal_write: &mut std::fs::File, show: bool) -> std::io::Result<()> {
+    let pkt = encode_pty_signal_showhide(show);
+    signal_write.write_all(&pkt)
+}
+
+#[cfg(windows)]
+fn write_pty_signal_resize(
+    signal_write: &mut std::fs::File,
+    cols: u16,
+    rows: u16,
+) -> std::io::Result<()> {
+    let pkt = encode_pty_signal_resize(cols, rows);
+    signal_write.write_all(&pkt)
+}
+
+#[cfg(windows)]
+fn poll_process_exit_code(handle: &std::os::windows::io::OwnedHandle) -> Option<u32> {
+    wait_process_exit_code(handle, 0)
+}
+
+#[cfg(windows)]
+fn wait_process_exit_code(
+    handle: &std::os::windows::io::OwnedHandle,
+    timeout_ms: u32,
+) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    let raw = handle.as_raw_handle() as HANDLE;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a valid owned Windows process handle kept alive for this call.
+    let wait = unsafe { WaitForSingleObject(raw, timeout_ms) };
+    if wait == WAIT_OBJECT_0 {
+        let mut code: u32 = 0;
+        // SAFETY: `raw` is a valid signaled process handle and `code` is a valid out-pointer.
+        return (unsafe { GetExitCodeProcess(raw, &mut code) } != 0).then_some(code);
+    }
+    if wait == WAIT_FAILED {
+        // Fallback when handle lacks `SYNCHRONIZE` right: probe `GetExitCodeProcess` without
+        // blocking and treat `STILL_ACTIVE` (259) as still running.
+        let mut code: u32 = 0;
+        // SAFETY: `raw` is valid and `code` is a valid writable out-pointer.
+        if unsafe { GetExitCodeProcess(raw, &mut code) } != 0 && code != STILL_ACTIVE as u32 {
+            return Some(code);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn wait_process_exited(handle: &std::os::windows::io::OwnedHandle, timeout_ms: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    let raw = handle.as_raw_handle() as HANDLE;
+    if raw.is_null() {
+        return true;
+    }
+    // SAFETY: `raw` is a valid owned Windows process handle.
+    let wait = unsafe { WaitForSingleObject(raw, timeout_ms) };
+    if wait == WAIT_OBJECT_0 {
+        return true;
+    }
+    if wait == WAIT_FAILED {
+        let mut code: u32 = 0;
+        // SAFETY: `raw` is valid and `code` is a valid out-pointer.
+        if unsafe { GetExitCodeProcess(raw, &mut code) } != 0 {
+            return code != STILL_ACTIVE as u32;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn terminate_process_if_running(handle: &std::os::windows::io::OwnedHandle, exit_code: u32) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{GetProcessId, TerminateProcess};
+
+    if poll_process_exit_code(handle).is_some() {
+        return;
+    }
+    let raw = handle.as_raw_handle() as HANDLE;
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: `raw` is a valid owned Windows process handle; guard against terminating self.
+    let pid = unsafe { GetProcessId(raw) };
+    if pid != 0 && pid == std::process::id() {
+        return;
+    }
+    // SAFETY: `raw` is an external owned process handle that did not exit gracefully.
+    let _ = unsafe { TerminateProcess(raw, exit_code) };
 }
 
 fn process_pty_chunk(

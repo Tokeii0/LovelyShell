@@ -11,6 +11,7 @@ use lovely_config::{
 };
 use uuid::Uuid;
 
+use crate::model::{DefaultTerminalAction, DefaultTerminalViewStatus};
 use crate::theme_bridge::{
     SystemFontEntry, UiTokens, list_installed_fonts, refresh_installed_fonts, rgb_to_cpui,
     rgba_to_cpui,
@@ -143,6 +144,9 @@ pub struct SettingsState {
     pub ai_test_loading: bool,
     pub ai_test_result: Option<ConnectionTestResult>,
     pending_ai_cmd: Option<SettingsAiCommand>,
+    check_updates_requested: bool,
+    pub default_terminal: DefaultTerminalViewStatus,
+    pending_default_terminal_action: Option<DefaultTerminalAction>,
 }
 
 impl SettingsState {
@@ -174,6 +178,9 @@ impl SettingsState {
             ai_test_loading: false,
             ai_test_result: None,
             pending_ai_cmd: None,
+            check_updates_requested: false,
+            default_terminal: DefaultTerminalViewStatus::default(),
+            pending_default_terminal_action: None,
         };
         state.sync_selected_profile_buffers();
         state
@@ -212,6 +219,21 @@ impl SettingsState {
     /// Take the next pending asynchronous AI command (`FetchModels` or `TestConnection`).
     pub fn take_pending_ai_command(&mut self) -> Option<SettingsAiCommand> {
         self.pending_ai_cmd.take()
+    }
+
+    /// Take and clear any pending manual software update check requested from Settings.
+    pub fn take_check_updates_requested(&mut self) -> bool {
+        std::mem::replace(&mut self.check_updates_requested, false)
+    }
+
+    /// Update the live Windows 11 Default Terminal status displayed under Settings -> Desktop.
+    pub fn set_default_terminal_status(&mut self, status: DefaultTerminalViewStatus) {
+        self.default_terminal = status;
+    }
+
+    /// Take and clear the next pending Windows 11 Default Terminal action requested from Settings.
+    pub fn take_default_terminal_action(&mut self) -> Option<DefaultTerminalAction> {
+        self.pending_default_terminal_action.take()
     }
 
     /// Deliver the asynchronous result of `AiClient::fetch_models` into the Settings UI.
@@ -2167,6 +2189,161 @@ fn render_desktop_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTok
     {
         state.draft.notifications.long_command_threshold_secs = secs;
         changed = true;
+    }
+
+    hairline_divider(ui, tokens);
+    section_title(ui, "更新", tokens);
+
+    if toggle_row(
+        ui,
+        "启动时自动检查更新",
+        &mut state.draft.window.check_updates_on_startup,
+        tokens,
+    ) {
+        changed = true;
+    }
+
+    let ver_label = format!(
+        "v{}",
+        lovely_win::CURRENT_VERSION.trim_start_matches(['v', 'V'])
+    );
+    setting_row(ui, "当前版本", tokens, |ui| {
+        ui.row().gap(10).items_center().children(|ui| {
+            ui.text(&ver_label)
+                .mono()
+                .text_size(12.5)
+                .text_color(tokens.fg_secondary);
+            if ui
+                .button("检查更新")
+                .icon(IconName::Refresh)
+                .outline()
+                .small()
+                .clicked()
+            {
+                state.check_updates_requested = true;
+            }
+        });
+    });
+
+    hairline_divider(ui, tokens);
+    section_title(ui, "默认终端", tokens);
+
+    let dt_busy = state.default_terminal.busy;
+    let dt_registered = state.default_terminal.sparse_package_registered;
+    let dt_default = state.default_terminal.is_active_default;
+    let dt_feedback = state.default_terminal.feedback.clone();
+    let dt_feedback_err = state.default_terminal.feedback_is_error;
+
+    setting_row(ui, "系统列表", tokens, |ui| {
+        ui.row().gap(8).items_center().children(|ui| {
+            ui.text(if dt_registered { "已注册" } else { "未注册" })
+                .text_size(12)
+                .text_color(if dt_registered {
+                    tokens.success
+                } else {
+                    tokens.fg_muted
+                });
+            if dt_registered {
+                if ui
+                    .button("注销")
+                    .icon(IconName::Trash)
+                    .outline()
+                    .small()
+                    .disabled(dt_busy)
+                    .clicked()
+                    && !dt_busy
+                {
+                    state.pending_default_terminal_action =
+                        Some(DefaultTerminalAction::UnregisterSparsePackage);
+                }
+            } else if ui
+                .button("注册到列表")
+                .icon(IconName::Plus)
+                .outline()
+                .small()
+                .disabled(dt_busy)
+                .clicked()
+                && !dt_busy
+            {
+                state.pending_default_terminal_action =
+                    Some(DefaultTerminalAction::RegisterSparsePackage);
+            }
+            if ui
+                .button("系统设置")
+                .icon(IconName::ExternalLink)
+                .ghost()
+                .small()
+                .disabled(dt_busy)
+                .clicked()
+                && !dt_busy
+            {
+                state.pending_default_terminal_action =
+                    Some(DefaultTerminalAction::OpenWindowsSettings);
+            }
+        });
+    });
+
+    setting_row(ui, "默认接管", tokens, |ui| {
+        ui.row().gap(8).items_center().children(|ui| {
+            ui.text(if dt_default { "已接管" } else { "系统默认" })
+                .text_size(12)
+                .text_color(if dt_default {
+                    tokens.success
+                } else {
+                    tokens.fg_muted
+                });
+            if dt_default {
+                if ui
+                    .button("恢复默认")
+                    .icon(IconName::Refresh)
+                    .outline()
+                    .small()
+                    .disabled(dt_busy)
+                    .clicked()
+                    && !dt_busy
+                {
+                    state.pending_default_terminal_action =
+                        Some(DefaultTerminalAction::RestoreDefault);
+                }
+            } else if ui
+                .button("设为默认")
+                .icon(IconName::Terminal)
+                .primary()
+                .small()
+                .disabled(dt_busy)
+                .clicked()
+                && !dt_busy
+            {
+                state.pending_default_terminal_action =
+                    Some(DefaultTerminalAction::SetAsDefault);
+            }
+        });
+    });
+
+    if let Some(ref msg) = dt_feedback
+        && !msg.trim().is_empty()
+    {
+        let (fg, bg, icon) = if dt_feedback_err {
+            (tokens.error, tokens.error.alpha(0.12), IconName::Error)
+        } else {
+            (tokens.success, tokens.success.alpha(0.12), IconName::Check)
+        };
+        ui.row()
+            .w_fill()
+            .px(8)
+            .py(5)
+            .gap(6)
+            .items_center()
+            .rounded(tokens.radius_sm)
+            .bg(bg)
+            .border(1, fg.alpha(0.32))
+            .children(|ui| {
+                ui.icon(icon).size(12).text_color(fg);
+                ui.text(msg.trim())
+                    .text_size(11.5)
+                    .text_color(fg)
+                    .truncate();
+            });
     }
 
     changed

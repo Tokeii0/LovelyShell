@@ -53,6 +53,7 @@ fn default_config_toml_roundtrip_and_partial_defaults() {
     assert!((cfg.appearance.font_size - 13.5).abs() < f32::EPSILON);
     assert!((cfg.appearance.line_height - 1.28).abs() < f32::EPSILON);
     assert_eq!(cfg.appearance.backdrop, BackdropMode::Mica);
+    assert!(cfg.window.check_updates_on_startup);
     assert!((cfg.appearance.window_opacity - 0.94).abs() < f32::EPSILON);
     assert_eq!(cfg.appearance.wallpaper.path, None);
     assert_eq!(cfg.appearance.wallpaper.scope, WallpaperScope::Window);
@@ -129,6 +130,9 @@ show_git = false
 nerd_icons = true
 duration_threshold_ms = 5
 
+[window]
+check_updates_on_startup = false
+
 [ai]
 provider = "ollama"
 model = "qwen2.5-coder:7b"
@@ -168,6 +172,7 @@ temperature = 0.7
     assert!(parsed.terminal.prompt.show_exit_code);
     assert!(parsed.terminal.prompt.nerd_icons);
     assert_eq!(parsed.terminal.prompt.duration_threshold_ms, 5);
+    assert!(!parsed.window.check_updates_on_startup);
     assert_eq!(parsed.log_highlights.len(), default_log_highlight_rules().len());
 
     // HTTP error highlight rule matches explicit HTTP/status errors without false positives on plain numbers.

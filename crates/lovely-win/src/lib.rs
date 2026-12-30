@@ -4,7 +4,11 @@
 //! - Single-instance lock, system tray + Simplified Chinese menu, and Quake global hotkeys (`desktop`)
 //! - Windows toast notifications via `cpui-notify` (`notify`)
 //! - External URL / editor / Explorer opening (`shell_open`)
+//! - Native Win32 CPU/memory resource sampler (`sysmon`)
+//! - GitHub Releases auto-updater with SHA-256 verification (`updater`)
+//! - Windows 11 Default Terminal (`ITerminalHandoff3` COM + Sparse Package + IPC) (`default_terminal`)
 
+pub mod default_terminal;
 pub mod desktop;
 pub mod discovery;
 pub mod dwm;
@@ -12,10 +16,26 @@ pub mod error;
 pub mod notify;
 pub mod shell_open;
 pub mod sysmon;
+pub mod updater;
 
 /// Crate identifier.
 pub const CRATE_NAME: &str = "lovely-win";
 
+pub use default_terminal::{
+    CLSID_CONHOST_STR, CLSID_DEFAULT_DELEGATION_STR, COM_HANDOFF_ARG, ComHandoffOutcome,
+    ComServerRegistration, ConsoleHostInfo, DefaultTerminalStatus, HandoffPipeServer,
+    IID_ITERMINAL_HANDOFF_RAW, IID_ITERMINAL_HANDOFF_STR, IID_ITERMINAL_HANDOFF2_RAW,
+    IID_ITERMINAL_HANDOFF2_STR, IID_ITERMINAL_HANDOFF3_RAW, IID_ITERMINAL_HANDOFF3_STR,
+    IncomingHandoff, LOVELYSHELL_TERMINAL_CLSID_RAW, LOVELYSHELL_TERMINAL_CLSID_STR,
+    OPENCONSOLE_PROXY_STUB_CLSID_RAW, OPENCONSOLE_PROXY_STUB_CLSID_STR, SPARSE_PACKAGE_NAME,
+    SPARSE_PACKAGE_PUBLISHER, StartupDelegationBackup, TerminalStartupInfo,
+    build_sparse_appx_manifest, default_handoff_pipe_name, discover_console_host,
+    format_appx_version_quad, forward_handoff_to_pipe, is_com_handoff_invocation,
+    is_lovelyshell_active_pair, open_windows_default_terminal_settings,
+    parse_console_host_clsid_from_manifest, query_default_terminal_status, register_sparse_package,
+    resolve_restore_delegation_values, restore_default_terminal, run_com_handoff_entrypoint,
+    set_as_default_terminal, unregister_sparse_package,
+};
 pub use desktop::{
     DEFAULT_APP_ID, GlobalHotkeyManager, HotkeyEvent, SingleInstanceActivation,
     SingleInstanceGuard, SingleInstanceOutcome, TrayEvent, TrayManager, app_icon_bitmap,
@@ -39,3 +59,9 @@ pub use shell_open::{
     reveal_in_explorer,
 };
 pub use sysmon::{SystemMetrics, SystemMetricsSampler};
+pub use updater::{
+    CHECKSUM_ASSET_NAME, CURRENT_VERSION, GITHUB_REPO, RELEASE_ASSET_NAME, ReleaseInfo,
+    UpdateCheckOutcome, UpdateDownloadEvent, UpdaterWakeup, apply_staged_update_and_relaunch,
+    build_apply_update_script, check_latest_release_async, download_and_verify_async,
+    is_newer_version, parse_semver, parse_sha256sums, sha256_file_hex, sha256_hex,
+};

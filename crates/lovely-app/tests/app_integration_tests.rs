@@ -7,10 +7,13 @@ use cpui::{Bitmap, ClipboardImage, FontSet, Key, KeyCode, Mods, Shortcut, Snapsh
 use cpui_test::{Harness, Role, Setup};
 use lovely_ai::{ConnectionTestResult, InlineAiMode};
 use lovely_config::{AiProvider, AppConfig, BackdropMode, PromptStyle, WallpaperFit, WallpaperScope};
+use lovely_term::{encode_pty_signal_resize, encode_pty_signal_showhide};
 use lovely_ui::app::{LovelyApp, clean_shell_osc_title};
+use lovely_ui::model::{DefaultTerminalViewStatus, UpdateModalPhase};
 use lovely_ui::settings_view::FontSlot;
 use lovely_ui::wallpaper::WallpaperImage;
 use lovely_ui::{SettingsTab, SidebarSection, UiTokens, build_font_set_for};
+use lovely_win::{CURRENT_VERSION, IncomingHandoff, ReleaseInfo, sha256_file_hex, sha256_hex};
 
 fn save_snapshot_png(snap: &Snapshot, path: impl AsRef<Path>) -> std::io::Result<()> {
     let rgba: Vec<u8> = snap
@@ -741,6 +744,383 @@ fn overlays_palette_search_ai_gutter_and_settings_flow() {
 }
 
 #[test]
+fn end_to_end_auto_update_check_download_and_sha256_verify_flow() {
+    let fake_exe: Vec<u8> = (0..4096usize)
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xff) as u8)
+        .collect();
+    let expected_sha = sha256_hex(&fake_exe);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock github server");
+    let addr = listener.local_addr().unwrap();
+    let fake_exe_server = fake_exe.clone();
+    let expected_sha_server = expected_sha.clone();
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept updater request");
+            let (req_line, _, _) = read_mock_http_request(&mut stream);
+            if req_line.starts_with("GET /releases/latest ") {
+                let body = format!(
+                    r#"{{"tag_name":"v9.9.0","html_url":"https://github.com/Tokeii0/LovelyShell/releases/tag/v9.9.0","body":"- 滚动性能优化\n- 支持可拖拽滚动条与在线更新","assets":[{{"name":"lovelyshell-windows-x64.exe","size":{size},"browser_download_url":"http://{addr}/download/lovelyshell-windows-x64.exe"}},{{"name":"SHA256SUMS.txt","size":128,"browser_download_url":"http://{addr}/download/SHA256SUMS.txt"}}]}}"#,
+                    size = fake_exe_server.len(),
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).ok();
+            } else if req_line.starts_with("GET /download/lovelyshell-windows-x64.exe ") {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    fake_exe_server.len()
+                );
+                stream.write_all(header.as_bytes()).ok();
+                stream.write_all(&fake_exe_server).ok();
+            } else if req_line.starts_with("GET /download/SHA256SUMS.txt ") {
+                let body = format!("{expected_sha_server}  lovelyshell-windows-x64.exe\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).ok();
+            } else {
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(resp.as_bytes()).ok();
+            }
+        }
+    });
+
+    let mut h = make_demo_harness("mist-dusk");
+    h.app
+        .set_update_api_override_for_test(format!("http://{addr}/releases/latest"));
+
+    // 1. Click bottom-right `v{CURRENT_VERSION}` badge -> opens update modal and checks mock API.
+    let version_text = format!("v{CURRENT_VERSION}");
+    let ver_label = h.get(Role::Label, &version_text);
+    h.click_at(ver_label.center());
+    h.frame();
+    assert!(h.app.is_update_modal_open());
+
+    // 2. Poll until `下载并更新` button appears with v9.9.0 release details.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.find(Role::Button, "下载并更新").is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+        h.frame();
+    }
+    assert!(
+        h.find(Role::Button, "下载并更新").is_some(),
+        "expected `下载并更新` button after mock release check"
+    );
+
+    // 3. Click `下载并更新` -> downloads mock exe + SHA256SUMS.txt and verifies SHA-256.
+    h.click(Role::Button, "下载并更新");
+    let dl_deadline = Instant::now() + Duration::from_secs(5);
+    while h.find(Role::Button, "立即重启更新").is_none() && Instant::now() < dl_deadline {
+        std::thread::sleep(Duration::from_millis(15));
+        h.frame();
+    }
+    assert!(
+        h.find(Role::Button, "立即重启更新").is_some(),
+        "expected `立即重启更新` button after SHA-256 verification"
+    );
+
+    let staged = h
+        .app
+        .staged_update_path()
+        .expect("staged update file path")
+        .to_path_buf();
+    assert!(staged.is_file(), "staged update exe must exist on disk");
+    assert_eq!(
+        sha256_file_hex(&staged).expect("hash staged exe"),
+        expected_sha,
+        "staged exe SHA-256 must match mock SHA256SUMS.txt"
+    );
+
+    // 4. Headless `立即重启更新` closes modal safely without spawning external processes.
+    h.click(Role::Button, "立即重启更新");
+    h.frame();
+    assert!(!h.app.is_update_modal_open());
+
+    let _ = std::fs::remove_file(&staged);
+    server.join().expect("mock updater server thread");
+}
+
+#[test]
+fn auto_update_cancel_download_restores_available_phase_cleanly() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let release_server = Arc::new(AtomicBool::new(false));
+    let release_server_clone = Arc::clone(&release_server);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow mock updater");
+    let addr = listener.local_addr().unwrap();
+
+    let server = std::thread::spawn(move || {
+        // Request 1: latest release JSON
+        let (mut s1, _) = listener.accept().expect("accept release metadata");
+        let _ = read_mock_http_request(&mut s1);
+        let body = format!(
+            r#"{{"tag_name":"v9.9.1","html_url":"https://github.com/Tokeii0/LovelyShell/releases/tag/v9.9.1","body":"- 取消下载回退测试","assets":[{{"name":"lovelyshell-windows-x64.exe","size":1048576,"browser_download_url":"http://{addr}/download/lovelyshell-windows-x64.exe"}}]}}"#
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s1.write_all(resp.as_bytes()).ok();
+        drop(s1);
+
+        // Request 2: slow download stream paused until test clicks Cancel
+        let (mut s2, _) = listener.accept().expect("accept slow download");
+        let _ = read_mock_http_request(&mut s2);
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+        let _ = s2.write_all(header.as_bytes());
+        let _ = s2.write_all(&[0x55u8; 1024]);
+        let _ = s2.flush();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !release_server_clone.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(s2);
+    });
+
+    let mut h = make_demo_harness("mist-dusk");
+    h.app
+        .set_update_api_override_for_test(format!("http://{addr}/releases/latest"));
+
+    let version_text = format!("v{CURRENT_VERSION}");
+    let ver_label = h.get(Role::Label, &version_text);
+    h.click_at(ver_label.center());
+    h.frame();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.find(Role::Button, "下载并更新").is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+        h.frame();
+    }
+    assert!(h.find(Role::Button, "下载并更新").is_some());
+
+    // Start slow download -> `取消` button appears while downloading.
+    h.click(Role::Button, "下载并更新");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "取消").is_some(),
+        "expected `取消` button during active download"
+    );
+
+    // Click `取消` -> immediately returns to `Available` (`下载并更新`), NOT `下载失败` error!
+    h.click(Role::Button, "取消");
+    release_server.store(true, Ordering::Release);
+    h.frame();
+    std::thread::sleep(Duration::from_millis(60));
+    h.frame();
+
+    assert!(
+        h.find(Role::Button, "下载并更新").is_some(),
+        "cancelling download must restore `Available` phase with `下载并更新` button"
+    );
+    assert!(
+        h.find(Role::Label, "下载失败").is_none(),
+        "cancelling download must never show `下载失败` error"
+    );
+    assert!(
+        h.find(Role::Button, "重试").is_none(),
+        "cancelling download must not enter Error phase"
+    );
+
+    server.join().expect("slow mock server thread");
+}
+
+#[test]
+fn interactive_scrollbar_thumb_drag_in_full_app() {
+    let mut h = make_demo_harness("mist-dusk");
+    let mut lines = String::new();
+    for i in 1..=80 {
+        lines.push_str(&format!("scrollback-entry-{i:03} · 终端滚动验证行\r\n"));
+    }
+    h.app.feed_active_pane_bytes(lines.as_bytes());
+    h.frame();
+    h.frame();
+
+    let history = h.app.active_pane_history_size();
+    assert!(history >= 40, "expected >=40 scrollback lines, got {history}");
+    assert_eq!(h.app.active_pane_display_offset(), 0);
+
+    // Locate the active (leftmost) terminal pane directly from CPUI accessibility geometry.
+    let pane_rect = h
+        .all(Role::Terminal)
+        .into_iter()
+        .min_by(|a, b| a.rect().x.total_cmp(&b.rect().x))
+        .expect("active terminal pane")
+        .rect();
+    let sb_x = pane_rect.x + pane_rect.w - 5.0;
+    let bottom_thumb_y = pane_rect.y + pane_rect.h - 14.0;
+    let top_y = pane_rect.y + 6.0;
+
+    // Hover and drag the scrollbar thumb upward (including horizontal exit from the 14px strip).
+    h.move_to((sb_x, bottom_thumb_y));
+    h.drag_at((sb_x, bottom_thumb_y), (sb_x - 80.0, top_y));
+    assert_eq!(
+        h.app.active_pane_display_offset(),
+        history,
+        "dragging active pane scrollbar thumb to top must reach history_size immediately"
+    );
+
+    // Drag thumb back down to bottom -> returns cleanly to live bottom (`0`).
+    h.drag_at((sb_x, pane_rect.y + 14.0), (sb_x - 60.0, pane_rect.y + pane_rect.h - 6.0));
+    assert_eq!(
+        h.app.active_pane_display_offset(),
+        0,
+        "dragging thumb back down must return display_offset to 0"
+    );
+}
+
+#[cfg(windows)]
+fn create_win32_anon_pipe() -> (std::fs::File, std::fs::File) {
+    use std::ffi::c_void;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(
+            h_read_pipe: *mut *mut c_void,
+            h_write_pipe: *mut *mut c_void,
+            lp_pipe_attributes: *mut c_void,
+            n_size: u32,
+        ) -> i32;
+    }
+
+    let mut read_h: *mut c_void = std::ptr::null_mut();
+    let mut write_h: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe { CreatePipe(&mut read_h, &mut write_h, std::ptr::null_mut(), 65536) };
+    assert_ne!(ok, 0, "Win32 CreatePipe failed");
+    let read_owned = unsafe { OwnedHandle::from_raw_handle(read_h as RawHandle) };
+    let write_owned = unsafe { OwnedHandle::from_raw_handle(write_h as RawHandle) };
+    (std::fs::File::from(read_owned), std::fs::File::from(write_owned))
+}
+
+#[cfg(windows)]
+#[test]
+fn default_terminal_handoff_opens_new_tab_renders_vt_and_emits_resize_signal() {
+    use std::os::windows::io::OwnedHandle;
+    use std::sync::mpsc;
+
+    // Construct harness BEFORE pipe peer handles so even on panic, `out_write` drops before `h`
+    // and the PTY reader thread observes EOF immediately without blocking unwind.
+    let mut h = make_demo_harness("mist-dusk");
+    assert_eq!(h.app.tab_count(), 3);
+
+    let (in_read, in_write) = create_win32_anon_pipe();
+    let (out_read, mut out_write) = create_win32_anon_pipe();
+    let (mut sig_read, sig_write) = create_win32_anon_pipe();
+    let (ref_read, ref_write) = create_win32_anon_pipe();
+
+    let handoff = IncomingHandoff {
+        term_in_write: in_write,
+        term_out_read: out_read,
+        signal_write: sig_write,
+        reference: OwnedHandle::from(ref_write),
+        server_proc: None,
+        client_proc: None,
+        title: Some(r"C:\Windows\System32\cmd.exe - ping demo".into()),
+        cols: 80,
+        rows: 24,
+    };
+
+    let (tx, rx) = mpsc::channel();
+    h.app.attach_handoff_channel(rx);
+    tx.send(handoff).expect("send handoff");
+    h.frame();
+    h.frame();
+
+    // 1. Handoff reuses active workspace by opening a new focused tab with cleaned title.
+    assert_eq!(h.app.tab_count(), 4);
+    assert_eq!(
+        h.app.active_tab_display_title().as_deref(),
+        Some("ping demo")
+    );
+
+    // 2. Verify initial SHOWHIDE(true) + RESIZE(80, 24) and subsequent layout RESIZE packets
+    //    via a timeout-bounded pipe reader so tests can never hang on a missing packet.
+    let (sig_tx, sig_rx) = mpsc::channel::<Vec<u8>>();
+    let sig_reader_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        loop {
+            match sig_read.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if sig_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut sig_bytes = Vec::new();
+    let sig_deadline = Instant::now() + Duration::from_secs(3);
+    while sig_bytes.len() < 16 && Instant::now() < sig_deadline {
+        if let Ok(chunk) = sig_rx.recv_timeout(Duration::from_millis(30)) {
+            sig_bytes.extend_from_slice(&chunk);
+        } else {
+            h.frame();
+        }
+    }
+    assert!(
+        sig_bytes.len() >= 16,
+        "expected >=16 signal bytes (4B SHOWHIDE + 6B initial RESIZE + 6B layout RESIZE), got {} bytes: {:?}",
+        sig_bytes.len(),
+        sig_bytes
+    );
+    assert_eq!(&sig_bytes[0..4], &encode_pty_signal_showhide(true));
+    assert_eq!(&sig_bytes[4..10], &encode_pty_signal_resize(80, 24));
+
+    let layout_resize = &sig_bytes[10..16];
+    assert_eq!(u16::from_le_bytes([layout_resize[0], layout_resize[1]]), 8);
+    let resized_cols = u16::from_le_bytes([layout_resize[2], layout_resize[3]]);
+    let resized_rows = u16::from_le_bytes([layout_resize[4], layout_resize[5]]);
+    assert!(
+        resized_cols != 80 || resized_rows != 24,
+        "expected full-window tab layout resize packet differing from 80x24, got {resized_cols}x{resized_rows}"
+    );
+
+    // 3. Write VT + CJK output through the external ConPTY pipe and verify live grid & pixel render.
+    let before_vt_pixels = h.snapshot().pixels.clone();
+    out_write
+        .write_all("\x1b[32mHANDOFF_OK\x1b[0m 默认终端接管成功\r\n".as_bytes())
+        .expect("write VT bytes into handoff out pipe");
+    out_write.flush().ok();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_vt = false;
+    while Instant::now() < deadline {
+        h.frame();
+        let recent = h.app.active_pane_recent_text(64);
+        if recent.contains("HANDOFF_OK") && recent.contains("默认终端接管成功") {
+            saw_vt = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_vt, "expected active handoff pane to receive VT + CJK output");
+    assert_ne!(
+        before_vt_pixels,
+        h.snapshot().pixels,
+        "rendered pixels must update after external ConPTY output arrives"
+    );
+
+    // Clean teardown: drop peer handles and app cleanly without hanging.
+    drop(out_write);
+    drop(in_read);
+    drop(ref_read);
+    drop(h);
+    let _ = sig_reader_thread.join();
+}
+
+#[test]
 fn export_visual_screenshots_when_requested() {
     let Ok(dir) = std::env::var("LOVELYSHELL_SCREENSHOT_DIR") else {
         return;
@@ -953,4 +1333,89 @@ fn export_visual_screenshots_when_requested() {
     h_acrylic.app.open_ai_inline(InlineAiMode::Generate);
     h_acrylic.frame();
     save_snapshot_png(h_acrylic.snapshot(), out.join("21_ai_inline_light.png")).expect("save 21");
+
+    // 22: Dark `薄雾暮色` with bottom-right `v0.2.0` update badge + centered `软件更新` modal
+    let mut h_upd = make_demo_harness("mist-dusk");
+    let demo_release = ReleaseInfo {
+        version: "0.2.0".into(),
+        tag: "v0.2.0".into(),
+        notes: "- 终端滚动性能优化与快照缓存\n- 新增可拖拽右侧滚动条\n- 支持 GitHub Releases 一键检查与校验更新"
+            .into(),
+        html_url: "https://github.com/Tokeii0/LovelyShell/releases/tag/v0.2.0".into(),
+        download_url: "https://github.com/Tokeii0/LovelyShell/releases/download/v0.2.0/lovelyshell-windows-x64.exe"
+            .into(),
+        download_size: 5_242_880,
+        checksum_url: Some(
+            "https://github.com/Tokeii0/LovelyShell/releases/download/v0.2.0/SHA256SUMS.txt".into(),
+        ),
+    };
+    h_upd.app.set_demo_update_modal(
+        true,
+        Some(demo_release.clone()),
+        UpdateModalPhase::Available {
+            version: demo_release.version,
+            notes: demo_release.notes,
+            html_url: demo_release.html_url,
+            size_bytes: demo_release.download_size,
+        },
+    );
+    h_upd.frame();
+    save_snapshot_png(
+        h_upd.snapshot(),
+        out.join("22_update_modal_and_version.png"),
+    )
+    .expect("save 22");
+
+    // 23: Dark `薄雾暮色` terminal with 80 scrollback lines scrolled midway + hovered expanded right-edge scrollbar
+    let mut h_sb = make_demo_harness("mist-dusk");
+    let mut sb_lines = String::new();
+    for i in 1..=80 {
+        sb_lines.push_str(&format!(
+            "2026-12-30T17:50:{sec:02}Z INFO  scroll-line-{i:03} · 流畅滚动条验证输出\r\n",
+            sec = i % 60
+        ));
+    }
+    h_sb.app.feed_active_pane_bytes(sb_lines.as_bytes());
+    h_sb.frame();
+    h_sb.frame();
+    let hist = h_sb.app.active_pane_history_size();
+    h_sb.app.scroll_active_pane_to_offset(hist / 2);
+    h_sb.frame();
+    let active_rect = h_sb
+        .all(Role::Terminal)
+        .into_iter()
+        .min_by(|a, b| a.rect().x.total_cmp(&b.rect().x))
+        .expect("active pane rect for screenshot 23")
+        .rect();
+    let sb_hover_x = active_rect.x + active_rect.w - 5.0;
+    let sb_hover_y = active_rect.y + active_rect.h * 0.5;
+    h_sb.move_to((sb_hover_x, sb_hover_y));
+    h_sb.frame();
+    save_snapshot_png(
+        h_sb.snapshot(),
+        out.join("23_scrollbar_hovered_active.png"),
+    )
+    .expect("save 23");
+
+    // 24: Dark `薄雾暮色` Settings -> `桌面` showing `更新` and `默认终端` sections cleanly
+    let mut h_dt = make_demo_harness("mist-dusk");
+    h_dt.app.set_demo_default_terminal_status(DefaultTerminalViewStatus {
+        developer_mode_enabled: true,
+        console_host_available: true,
+        sparse_package_registered: true,
+        com_registry_registered: true,
+        is_active_default: true,
+        busy: false,
+        feedback: None,
+        feedback_is_error: false,
+    });
+    h_dt.app.open_settings(SettingsTab::Desktop);
+    h_dt.frame();
+    h_dt.scroll_at((680.0, 380.0), 0.0, 360.0);
+    h_dt.frame();
+    save_snapshot_png(
+        h_dt.snapshot(),
+        out.join("24_settings_desktop_default_terminal.png"),
+    )
+    .expect("save 24");
 }

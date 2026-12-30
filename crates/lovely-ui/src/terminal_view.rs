@@ -31,8 +31,105 @@ pub const GUTTER_WIDTH: f32 = 18.0;
 /// Width reserved on the right edge for the subtle scrollback thumb.
 pub const SCROLLBAR_WIDTH: f32 = 6.0;
 
+/// Invisible right-edge pointer hit strip width (logical px) for easy scrollbar grabbing.
+pub const SCROLLBAR_HIT_WIDTH: f32 = 14.0;
+
+/// Minimum scrollbar thumb height (logical px) so long scrollback buffers remain easy to grab.
+pub const SCROLLBAR_MIN_THUMB_H: f32 = 26.0;
+
 /// Standard terminal cursor blink half-period.
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
+/// Computed scrollbar track and thumb geometry shared identically by hit-testing and painting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollbarGeometry {
+    pub hit_rect: Rect,
+    pub track_y: f32,
+    pub track_h: f32,
+    pub thumb_y: f32,
+    pub thumb_h: f32,
+    pub max_travel: f32,
+    pub history_size: usize,
+}
+
+impl ScrollbarGeometry {
+    /// Map a desired thumb top Y coordinate (`py - grab_offset_y`) into a clamped `display_offset`.
+    pub fn display_offset_for_thumb_top(&self, thumb_top: f32) -> usize {
+        if self.history_size == 0 || self.max_travel <= 0.001 {
+            return 0;
+        }
+        let clamped = thumb_top.clamp(self.track_y, self.track_y + self.max_travel);
+        let frac_from_top = ((clamped - self.track_y) / self.max_travel).clamp(0.0, 1.0);
+        ((1.0 - frac_from_top) * self.history_size as f32).round() as usize
+    }
+}
+
+/// Compute interactive right-edge scrollbar geometry for `rect`, returning `None` when no
+/// scrollback exists or the pane is too small.
+pub fn compute_scrollbar_geometry(
+    rect: Rect,
+    history_size: usize,
+    rows: usize,
+    display_offset: usize,
+) -> Option<ScrollbarGeometry> {
+    if history_size == 0 || rows == 0 || rect.w <= SCROLLBAR_HIT_WIDTH || rect.h <= 12.0 {
+        return None;
+    }
+    let track_y = rect.y + 4.0;
+    let track_h = (rect.h - 8.0).max(16.0);
+    let total = (history_size + rows) as f32;
+    let min_thumb = SCROLLBAR_MIN_THUMB_H.min(track_h);
+    let thumb_h = ((rows as f32 / total) * track_h).clamp(min_thumb, track_h);
+    let max_travel = (track_h - thumb_h).max(0.0);
+    // `display_offset == 0` is live bottom (`1.0`); `display_offset == history_size` is top (`0.0`).
+    let frac_from_top =
+        1.0 - (display_offset.min(history_size) as f32 / history_size as f32).clamp(0.0, 1.0);
+    let thumb_y = track_y + max_travel * frac_from_top;
+    let hit_w = SCROLLBAR_HIT_WIDTH.min(rect.w);
+    let hit_rect = Rect::new(rect.x + rect.w - hit_w, rect.y, hit_w, rect.h);
+    Some(ScrollbarGeometry {
+        hit_rect,
+        track_y,
+        track_h,
+        thumb_y,
+        thumb_h,
+        max_travel,
+        history_size,
+    })
+}
+
+/// Convert a CPUI vertical wheel/trackpad scroll delta (`scroll_px > 0` = scroll down) into
+/// terminal lines down, scaling proportionally across multi-notch wheel spins while preserving
+/// smooth sub-line accumulation for precision trackpads.
+pub fn compute_wheel_lines_down(
+    scroll_px: f32,
+    scroll_notches: bool,
+    line_h: f32,
+    accumulator: &mut f32,
+) -> i32 {
+    if !scroll_px.is_finite() || scroll_px.abs() <= 0.01 {
+        return 0;
+    }
+    if scroll_notches {
+        // On Windows, CPUI scales each discrete wheel notch by `SPI_GETWHEELSCROLLLINES * ui_line_h`
+        // (~54px for 1 notch = 3 lines). Dividing proportionally preserves 3 lines per single notch
+        // and scales smoothly on fast multi-notch wheel flicks instead of hard-capping at +-3.
+        let step = (line_h * 0.85).clamp(12.0, 22.0);
+        let raw = (scroll_px / step).round() as i32;
+        let clamped = raw.clamp(-36, 36);
+        if clamped == 0 {
+            if scroll_px > 0.0 { 1 } else { -1 }
+        } else {
+            clamped
+        }
+    } else {
+        *accumulator += scroll_px;
+        let step = line_h.max(12.0);
+        let delta = (*accumulator / step).trunc() as i32;
+        *accumulator -= delta as f32 * step;
+        delta.clamp(-48, 48)
+    }
+}
 
 /// Decoupled software wallpaper backdrop passed from the host window to terminal panes.
 ///
@@ -82,12 +179,18 @@ pub struct TerminalViewState {
     pub last_mouse_cell: Option<(usize, usize)>,
     pub mouse_button_down: Option<MouseButton>,
     pub scroll_accumulator: f32,
+    pub scrollbar_hovered: bool,
+    pub scrollbar_dragging: bool,
+    pub scrollbar_grab_offset_y: f32,
     pub cursor_blink_visible: bool,
     pub last_blink_toggle: Option<Instant>,
     pub ime_preedit: String,
     pub ime_preedit_cursor: Option<(usize, usize)>,
     /// Set to `true` by the host controller to move CPUI keyboard focus onto this pane.
     pub wants_focus: bool,
+    last_rect: Rect,
+    last_hovered: bool,
+    cached_snapshot: Option<(u64, Arc<TerminalSnapshot>)>,
 }
 
 impl Default for TerminalViewState {
@@ -108,11 +211,17 @@ impl Default for TerminalViewState {
             last_mouse_cell: None,
             mouse_button_down: None,
             scroll_accumulator: 0.0,
+            scrollbar_hovered: false,
+            scrollbar_dragging: false,
+            scrollbar_grab_offset_y: 0.0,
             cursor_blink_visible: true,
             last_blink_toggle: None,
             ime_preedit: String::new(),
             ime_preedit_cursor: None,
             wants_focus: false,
+            last_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            last_hovered: false,
+            cached_snapshot: None,
         }
     }
 }
@@ -137,6 +246,25 @@ impl TerminalViewState {
         self.last_blink_toggle = Some(Instant::now());
     }
 
+    /// Return cached `Arc<TerminalSnapshot>` when `session.revision()` is unchanged,
+    /// avoiding `Term` locking, grid copying, and regex highlight scans on idle/hover frames.
+    fn get_or_refresh_snapshot(&mut self, session: &TerminalSession) -> Arc<TerminalSnapshot> {
+        let rev = session.revision();
+        if let Some((cached_rev, ref snap)) = self.cached_snapshot
+            && cached_rev == rev
+        {
+            return Arc::clone(snap);
+        }
+        self.refresh_snapshot_now(session)
+    }
+
+    /// Force-refresh cached snapshot right after a synchronous scroll mutation on `session`.
+    fn refresh_snapshot_now(&mut self, session: &TerminalSession) -> Arc<TerminalSnapshot> {
+        let fresh = Arc::new(session.snapshot());
+        self.cached_snapshot = Some((fresh.revision, Arc::clone(&fresh)));
+        fresh
+    }
+
     fn compute_area_revision(
         &self,
         snapshot_rev: u64,
@@ -153,6 +281,8 @@ impl TerminalViewState {
         self.local_revision.hash(&mut h);
         meta.focused.hash(&mut h);
         self.cursor_blink_visible.hash(&mut h);
+        self.scrollbar_hovered.hash(&mut h);
+        self.scrollbar_dragging.hash(&mut h);
         meta.font_family.hash(&mut h);
         meta.font_size.to_bits().hash(&mut h);
         meta.line_height.to_bits().hash(&mut h);
@@ -196,7 +326,7 @@ impl TerminalViewState {
 pub struct PanePaintJob {
     pub tag: u32,
     pub pane_id: PaneId,
-    pub snapshot: TerminalSnapshot,
+    pub snapshot: Arc<TerminalSnapshot>,
     pub palette: ThemePalette,
     pub tokens: UiTokens,
     pub mono_font: Font,
@@ -209,6 +339,8 @@ pub struct PanePaintJob {
     pub inactive_dim: f32,
     pub hovered_link: Option<(usize, DetectedLink)>,
     pub hovered_gutter_row: Option<usize>,
+    pub scrollbar_hovered: bool,
+    pub scrollbar_dragging: bool,
     pub ime_preedit: String,
     pub ime_preedit_cursor: Option<(usize, usize)>,
     pub wallpaper: Option<WallpaperBackdrop>,
@@ -281,8 +413,98 @@ pub fn render_terminal_pane_slot(
         state.bump_revision();
     }
 
-    // 3. Snapshot terminal grid once under a brief lock.
-    let snapshot = session.snapshot();
+    // 3. Reuse cached `Arc<TerminalSnapshot>` whenever `session.revision()` is unchanged.
+    let mut snapshot = state.get_or_refresh_snapshot(session);
+
+    // 3b. Zero-frame-latency pre-pass for active scrollbar drags, hovered scrollbar interactions,
+    //     and hovered wheel scrolling using the verified previous-frame pane rect so `CustomArea`
+    //     receives the updated revision and paints the newly scrolled position on THIS frame.
+    let mut scrollbar_handled_early = false;
+    let mut scrollbar_pressed_early = false;
+    let mut wheel_handled_early = false;
+
+    if !input_blocked && state.last_rect.w > 1.0 && state.last_rect.h > 1.0 {
+        let early_sb = if snapshot.mode.alt_screen {
+            None
+        } else {
+            compute_scrollbar_geometry(
+                state.last_rect,
+                snapshot.history_size,
+                snapshot.rows,
+                snapshot.display_offset,
+            )
+        };
+
+        if state.scrollbar_dragging {
+            if let (Some(sb), Some((_, py))) = (early_sb, ui.pointer()) {
+                let target = sb.display_offset_for_thumb_top(py - state.scrollbar_grab_offset_y);
+                if session.scroll_to_display_offset(target) {
+                    snapshot = state.refresh_snapshot_now(session);
+                }
+            }
+            if ui.input().released || !ui.input().down || early_sb.is_none() {
+                state.scrollbar_dragging = false;
+                state.bump_revision();
+            }
+            scrollbar_handled_early = true;
+        } else if state.last_hovered && !state.dragging_selection {
+            let over_sb = early_sb.is_some_and(|sb| {
+                ui.pointer()
+                    .is_some_and(|(px, py)| sb.hit_rect.contains(px, py))
+            });
+            if state.scrollbar_hovered != over_sb {
+                state.scrollbar_hovered = over_sb;
+                state.bump_revision();
+            }
+            if over_sb
+                && ui.input().pressed
+                && let (Some(sb), Some((_, py))) = (early_sb, ui.pointer())
+            {
+                if py >= sb.thumb_y && py <= sb.thumb_y + sb.thumb_h {
+                    state.scrollbar_dragging = true;
+                    state.scrollbar_grab_offset_y = (py - sb.thumb_y).clamp(0.0, sb.thumb_h);
+                } else {
+                    let target = sb.display_offset_for_thumb_top(py - sb.thumb_h * 0.5);
+                    state.scrollbar_dragging = true;
+                    state.scrollbar_grab_offset_y = sb.thumb_h * 0.5;
+                    if session.scroll_to_display_offset(target) {
+                        snapshot = state.refresh_snapshot_now(session);
+                    }
+                }
+                state.bump_revision();
+                scrollbar_handled_early = true;
+                scrollbar_pressed_early = true;
+            }
+        }
+
+        let scroll_px = ui.input().scroll;
+        let pty_mouse = snapshot.mode.mouse_mode_active() && !ui.input().shift;
+        if state.last_hovered
+            && scroll_px.abs() > 0.01
+            && !pty_mouse
+            && !(snapshot.mode.alt_screen && snapshot.mode.alternate_scroll)
+            && ui
+                .pointer()
+                .is_some_and(|(px, py)| state.last_rect.contains(px, py))
+        {
+            let lines_down = compute_wheel_lines_down(
+                scroll_px,
+                ui.input().scroll_notches,
+                line_h,
+                &mut state.scroll_accumulator,
+            );
+            let lines_up = -lines_down;
+            if lines_up != 0 && session.scroll_display(lines_up) {
+                snapshot = state.refresh_snapshot_now(session);
+            }
+            wheel_handled_early = true;
+        }
+    } else if state.scrollbar_dragging || state.scrollbar_hovered {
+        state.scrollbar_dragging = false;
+        state.scrollbar_hovered = false;
+        state.bump_revision();
+    }
+
     let rev = state.compute_area_revision(
         snapshot.revision,
         font_rev,
@@ -303,12 +525,18 @@ pub fn render_terminal_pane_slot(
         .aria_label(&meta.title)
         .response();
 
-    if state.wants_focus && !input_blocked {
+    if (state.wants_focus || scrollbar_pressed_early) && !input_blocked {
         ui.focus(&area);
         state.wants_focus = false;
+        if scrollbar_pressed_early {
+            actions.push(TerminalPaneAction::Focus(pane_id));
+            state.reset_cursor_blink();
+        }
     }
 
     let rect = area.rect();
+    state.last_rect = rect;
+    state.last_hovered = area.hovered();
     let gutter_w = if snapshot.mode.alt_screen {
         0.0
     } else {
@@ -361,29 +589,38 @@ pub fn render_terminal_pane_slot(
         state.bump_revision();
     }
 
-    // 7. Pointer, gutter dots, Ctrl+Click links, selection, wheel & PTY mouse reporting.
+    // 7. Pointer, scrollbar, gutter dots, Ctrl+Click links, selection, wheel & PTY mouse reporting.
     if !input_blocked && rect.w > 1.0 && rect.h > 1.0 {
         handle_pointer_input(
             ui,
             &area,
             meta,
-            &snapshot,
+            session,
+            &mut snapshot,
             state,
             grid_left,
             grid_top,
             gutter_w,
             cell_w,
             line_h,
+            scrollbar_handled_early,
+            wheel_handled_early,
             &mut actions,
         );
     } else {
         state.dragging_selection = false;
         state.mouse_button_down = None;
         state.last_mouse_cell = None;
-        if state.hovered_link.is_some() || state.hovered_gutter_row.is_some() {
+        if state.hovered_link.is_some()
+            || state.hovered_gutter_row.is_some()
+            || state.scrollbar_hovered
+            || state.scrollbar_dragging
+        {
             state.hovered_link = None;
             state.hovered_link_row = None;
             state.hovered_gutter_row = None;
+            state.scrollbar_hovered = false;
+            state.scrollbar_dragging = false;
             state.bump_revision();
         }
     }
@@ -408,6 +645,8 @@ pub fn render_terminal_pane_slot(
         inactive_dim: meta.inactive_dim,
         hovered_link,
         hovered_gutter_row: state.hovered_gutter_row,
+        scrollbar_hovered: state.scrollbar_hovered,
+        scrollbar_dragging: state.scrollbar_dragging,
         ime_preedit: state.ime_preedit.clone(),
         ime_preedit_cursor: state.ime_preedit_cursor,
         wallpaper: wallpaper.cloned(),
@@ -555,13 +794,16 @@ fn handle_pointer_input(
     ui: &mut Ui<'_>,
     area: &cpui::Response,
     meta: &TerminalPaneMeta,
-    snapshot: &TerminalSnapshot,
+    session: &TerminalSession,
+    snapshot: &mut Arc<TerminalSnapshot>,
     state: &mut TerminalViewState,
     grid_left: f32,
     grid_top: f32,
     gutter_w: f32,
     cell_w: f32,
     line_h: f32,
+    scrollbar_handled_early: bool,
+    wheel_handled_early: bool,
     actions: &mut Vec<TerminalPaneAction>,
 ) {
     let pane_id = meta.pane_id;
@@ -575,6 +817,38 @@ fn handle_pointer_input(
         ctrl,
         alt: false,
     };
+
+    if scrollbar_handled_early {
+        if area.hovered() || state.scrollbar_dragging {
+            ui.set_cursor(CursorIcon::Default);
+        }
+        if state.hovered_link.is_some() || state.hovered_gutter_row.is_some() {
+            state.hovered_link = None;
+            state.hovered_link_row = None;
+            state.hovered_gutter_row = None;
+            state.bump_revision();
+        }
+        return;
+    }
+
+    let sb_geom = if snapshot.mode.alt_screen {
+        None
+    } else {
+        compute_scrollbar_geometry(
+            rect,
+            snapshot.history_size,
+            snapshot.rows,
+            snapshot.display_offset,
+        )
+    };
+    let over_scrollbar = area.hovered()
+        && !state.dragging_selection
+        && sb_geom.is_some_and(|sb| pointer.is_some_and(|(px, py)| sb.hit_rect.contains(px, py)));
+    if state.scrollbar_hovered != over_scrollbar {
+        state.scrollbar_hovered = over_scrollbar;
+        state.bump_revision();
+        ui.request_repaint();
+    }
 
     let mut over_gutter_mark: Option<lovely_term::GutterCommandMark> = None;
     let mut pointer_cell: Option<(usize, usize, Side)> = None;
@@ -597,7 +871,12 @@ fn handle_pointer_input(
         };
         pointer_cell = Some((col, row, side));
 
-        if area.hovered() && gutter_w > 0.0 && lx >= meta.padding_x && lx < grid_left && raw_row >= 0.0
+        if area.hovered()
+            && !over_scrollbar
+            && gutter_w > 0.0
+            && lx >= meta.padding_x
+            && lx < grid_left
+            && raw_row >= 0.0
         {
             over_gutter_mark = snapshot
                 .gutter_marks
@@ -616,6 +895,7 @@ fn handle_pointer_input(
 
     // Track Ctrl+Hover (and initial Ctrl+Press) clickable links.
     if area.hovered()
+        && !over_scrollbar
         && ctrl
         && (!ui.input().down || ui.input().pressed)
         && over_gutter_mark.is_none()
@@ -643,20 +923,40 @@ fn handle_pointer_input(
 
     // Update pointer cursor shape.
     if area.hovered() {
-        if over_gutter_mark.is_some() || state.hovered_link.is_some() {
-            ui.set_cursor(CursorIcon::Pointer);
-        } else if pty_mouse {
+        if over_scrollbar || state.scrollbar_dragging || pty_mouse {
             ui.set_cursor(CursorIcon::Default);
+        } else if over_gutter_mark.is_some() || state.hovered_link.is_some() {
+            ui.set_cursor(CursorIcon::Pointer);
         } else {
             ui.set_cursor(CursorIcon::Text);
         }
     }
 
-    // Primary press inside terminal pane.
+    // Primary press inside terminal pane (fallback scrollbar grab/track click when pointer jumped
+    // straight into the scrollbar strip without a prior hover frame).
     if area.pressed() && ui.input().pressed {
         ui.focus(area);
         actions.push(TerminalPaneAction::Focus(pane_id));
         state.reset_cursor_blink();
+
+        if over_scrollbar
+            && let (Some(sb), Some((_, py))) = (sb_geom, pointer)
+        {
+            if py >= sb.thumb_y && py <= sb.thumb_y + sb.thumb_h {
+                state.scrollbar_dragging = true;
+                state.scrollbar_grab_offset_y = (py - sb.thumb_y).clamp(0.0, sb.thumb_h);
+            } else {
+                let target = sb.display_offset_for_thumb_top(py - sb.thumb_h * 0.5);
+                state.scrollbar_dragging = true;
+                state.scrollbar_grab_offset_y = sb.thumb_h * 0.5;
+                if session.scroll_to_display_offset(target) {
+                    *snapshot = state.refresh_snapshot_now(session);
+                }
+            }
+            state.bump_revision();
+            ui.request_repaint();
+            return;
+        }
 
         if let Some(mark) = over_gutter_mark.clone() {
             let anchor = pointer.unwrap_or((rect.x + grid_left, rect.y + grid_top));
@@ -840,19 +1140,16 @@ fn handle_pointer_input(
         }
     }
 
-    // Mouse wheel / trackpad vertical scroll.
+    // Mouse wheel / trackpad vertical scroll (handles PTY mouse / alternate scroll always,
+    // and acts as synchronous fallback for normal scrollback when wheel fired without prior hover).
     let scroll_px = ui.input().scroll;
-    if area.hovered() && scroll_px.abs() > 0.01 {
-        let lines_down = if ui.input().scroll_notches {
-            // Crisp 3 lines per wheel notch.
-            if scroll_px > 0.0 { 3 } else { -3 }
-        } else {
-            state.scroll_accumulator += scroll_px;
-            let step = line_h.max(12.0);
-            let delta = (state.scroll_accumulator / step).trunc() as i32;
-            state.scroll_accumulator -= delta as f32 * step;
-            delta
-        };
+    if !wheel_handled_early && area.hovered() && scroll_px.abs() > 0.01 {
+        let lines_down = compute_wheel_lines_down(
+            scroll_px,
+            ui.input().scroll_notches,
+            line_h,
+            &mut state.scroll_accumulator,
+        );
 
         // `lovely-term::Scroll::Delta(+n)` scrolls UP into history; CPUI `scroll > 0` is DOWN.
         let lines_up = -lines_down;
@@ -864,7 +1161,7 @@ fn handle_pointer_input(
                     } else {
                         MouseButton::WheelDown
                     };
-                    let count = lines_up.unsigned_abs().min(8);
+                    let count = lines_up.unsigned_abs().min(12);
                     for _ in 0..count {
                         if let Some(bytes) = encode_mouse_sgr(
                             btn,
@@ -882,11 +1179,10 @@ fn handle_pointer_input(
                 if let Some(bytes) = encode_alternate_scroll(lines_up, snapshot.mode) {
                     actions.push(TerminalPaneAction::SendBytes { pane_id, bytes });
                 }
-            } else {
-                actions.push(TerminalPaneAction::ScrollDelta {
-                    pane_id,
-                    lines: lines_up,
-                });
+            } else if session.scroll_display(lines_up) {
+                *snapshot = state.refresh_snapshot_now(session);
+                state.bump_revision();
+                ui.request_repaint();
             }
         }
     }
@@ -904,14 +1200,20 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
         let palette = &job.palette;
         let snap = &job.snapshot;
 
-        // 1. Terminal surface background (plus optional seamless wallpaper backdrop + tint).
-        // Because the terminal `CustomArea` is `.opaque()`, always lay down an opaque base fill
-        // first so any residual edge pixel (e.g. during window resize or letterboxed wallpaper)
-        // cleanly shows the theme background with zero ghosting from prior frames.
+        // 1. Terminal surface background (plus optional seamless wallpaper backdrop).
+        // Fast-path: when `wp` is pre-tinted & opaque (`tint.a <= 0.001`), scale matches 1:1,
+        // and `wp` fully covers `rect` in physical pixels, blit in a single `frame.pixels(...)`
+        // pass with zero redundant base fill or scrim alpha-blend!
         let scale = frame.scale().max(0.5);
-        frame.rect(rect, tokens.terminal_bg.alpha(1.0));
-        if let Some(ref wp) = job.wallpaper {
-            blit_wallpaper_backdrop(frame, rect, wp, scale);
+        let painted_wallpaper_full = job
+            .wallpaper
+            .as_ref()
+            .is_some_and(|wp| try_blit_pre_tinted_opaque_wallpaper(frame, rect, wp, scale));
+        if !painted_wallpaper_full {
+            frame.rect(rect, tokens.terminal_bg.alpha(1.0));
+            if let Some(ref wp) = job.wallpaper {
+                blit_wallpaper_backdrop(frame, rect, wp, scale);
+            }
         }
 
         // 2. Recompute pixel-snapped cell metrics matching `render_terminal_pane_slot`.
@@ -1287,22 +1589,32 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
             );
         }
 
-        // 7. Subtle right-edge scrollbar thumb when scrollback exists.
-        if !snap.mode.alt_screen && snap.history_size > 0 && snap.rows > 0 {
-            let track_y = rect.y + 4.0;
-            let track_h = (rect.h - 8.0).max(16.0);
-            let total = (snap.history_size + snap.rows) as f32;
-            let thumb_h = ((snap.rows as f32 / total) * track_h).clamp(22.0, track_h);
-            // `display_offset == 0` is bottom; `display_offset == history_size` is top.
-            let frac_from_top =
-                1.0 - (snap.display_offset as f32 / snap.history_size.max(1) as f32).clamp(0.0, 1.0);
-            let thumb_y = track_y + (track_h - thumb_h) * frac_from_top;
-            let thumb_w = 4.0;
+        // 7. Interactive right-edge scrollbar (4px subtle pill idle; widens to 7px + track on hover/drag).
+        if !snap.mode.alt_screen
+            && let Some(sb) =
+                compute_scrollbar_geometry(rect, snap.history_size, snap.rows, snap.display_offset)
+        {
+            let active = job.scrollbar_hovered || job.scrollbar_dragging;
+            let thumb_w = if active { 7.0 } else { 4.0 };
             let thumb_x = rect.x + rect.w - thumb_w - 2.0;
+            if active {
+                frame.rounded(
+                    Rect::new(thumb_x, sb.track_y, thumb_w, sb.track_h),
+                    thumb_w * 0.5,
+                    tokens.fg_muted.alpha(0.10),
+                );
+            }
+            let thumb_color = if job.scrollbar_dragging {
+                tokens.accent.alpha(0.85)
+            } else if job.scrollbar_hovered {
+                tokens.fg_secondary.alpha(0.65)
+            } else {
+                tokens.fg_muted.alpha(0.36)
+            };
             frame.rounded(
-                Rect::new(thumb_x, thumb_y, thumb_w, thumb_h),
+                Rect::new(thumb_x, sb.thumb_y, thumb_w, sb.thumb_h),
                 thumb_w * 0.5,
-                tokens.fg_muted.alpha(0.36),
+                thumb_color,
             );
         }
 
@@ -1658,14 +1970,14 @@ pub fn paint_powerline_or_prompt_glyph(
     true
 }
 
-/// Blit the aligned sub-rectangle of `wp.rgba` covering `rect` relative to `wp.origin_logical`,
-/// then overlay `wp.tint` for guaranteed text legibility in both dark and light themes.
-fn blit_wallpaper_backdrop(
-    frame: &mut Frame<'_>,
-    rect: Rect,
-    wp: &WallpaperBackdrop,
-    frame_scale: f32,
-) {
+#[inline]
+fn round_half_up_i32(v: f32) -> i32 {
+    let floor = v.floor();
+    let rounded = if v - floor >= 0.5 { floor + 1.0 } else { floor };
+    rounded as i32
+}
+
+fn is_valid_wallpaper(wp: &WallpaperBackdrop, frame_scale: f32) -> bool {
     if wp.width_px == 0
         || wp.height_px == 0
         || wp.width_px > 65_536
@@ -1675,7 +1987,7 @@ fn blit_wallpaper_backdrop(
         || !wp.origin_logical.0.is_finite()
         || !wp.origin_logical.1.is_finite()
     {
-        return;
+        return false;
     }
 
     let ox_px = (wp.origin_logical.0 * frame_scale).round();
@@ -1685,16 +1997,61 @@ fn blit_wallpaper_backdrop(
         || ox_px.abs() > 10_000_000.0
         || oy_px.abs() > 10_000_000.0
     {
-        return;
+        return false;
     }
 
     let Some(expected_bytes) = (wp.width_px as usize)
         .checked_mul(wp.height_px as usize)
         .and_then(|px| px.checked_mul(4))
     else {
-        return;
+        return false;
     };
-    if wp.rgba.len() < expected_bytes {
+    wp.rgba.len() >= expected_bytes
+}
+
+/// 1-pass opaque wallpaper blit fast-path: when `wp` is pre-tinted (`tint.a <= 0.001`),
+/// matches `frame_scale` 1:1, and covers every physical pixel of `rect`, overwrite `rect`
+/// directly via one `frame.pixels(...)` call without redundant background fill or tint blend.
+fn try_blit_pre_tinted_opaque_wallpaper(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    wp: &WallpaperBackdrop,
+    frame_scale: f32,
+) -> bool {
+    if !is_valid_wallpaper(wp, frame_scale)
+        || !wp.tint.a.is_finite()
+        || wp.tint.a > 0.001
+        || (wp.scale - frame_scale).abs() >= 0.001
+    {
+        return false;
+    }
+
+    let wp_x0 = round_half_up_i32(wp.origin_logical.0 * frame_scale);
+    let wp_y0 = round_half_up_i32(wp.origin_logical.1 * frame_scale);
+    let wp_x1 = wp_x0 + wp.width_px as i32;
+    let wp_y1 = wp_y0 + wp.height_px as i32;
+    let r_x0 = round_half_up_i32(rect.x * frame_scale);
+    let r_y0 = round_half_up_i32(rect.y * frame_scale);
+    let r_x1 = round_half_up_i32((rect.x + rect.w) * frame_scale);
+    let r_y1 = round_half_up_i32((rect.y + rect.h) * frame_scale);
+
+    if wp_x0 > r_x0 || wp_y0 > r_y0 || wp_x1 < r_x1 || wp_y1 < r_y1 {
+        return false;
+    }
+
+    frame.pixels(wp.origin_logical, wp.width_px, wp.height_px, &wp.rgba, rect);
+    true
+}
+
+/// Blit the aligned sub-rectangle of `wp.rgba` covering `rect` relative to `wp.origin_logical`,
+/// then overlay `wp.tint` for guaranteed text legibility in both dark and light themes.
+fn blit_wallpaper_backdrop(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    wp: &WallpaperBackdrop,
+    frame_scale: f32,
+) {
+    if !is_valid_wallpaper(wp, frame_scale) {
         return;
     }
 

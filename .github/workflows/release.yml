@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0; defaults to ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  UPX_VERSION: "4.2.4"
+
+jobs:
+  build-and-release:
+    name: Build Windows x64 Release (UPX + SHA256)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Workspace Tests
+        run: cargo test --workspace
+
+      - name: Build Release Binary
+        run: cargo build --release --bin lovelyshell
+
+      - name: Pack with UPX and Verify Integrity + Icon
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $rawExe = (Resolve-Path "target\release\lovelyshell.exe").Path
+          $packedExe = Join-Path (Resolve-Path "dist").Path "lovelyshell-windows-x64.exe"
+          $rawBytes = (Get-Item $rawExe).Length
+
+          $upxZip = Join-Path $env:RUNNER_TEMP "upx-$env:UPX_VERSION-win64.zip"
+          $upxDir = Join-Path $env:RUNNER_TEMP "upx-extract"
+          $upxUrl = "https://github.com/upx/upx/releases/download/v$env:UPX_VERSION/upx-$env:UPX_VERSION-win64.zip"
+          Invoke-WebRequest -Uri $upxUrl -OutFile $upxZip
+          Expand-Archive -Path $upxZip -DestinationPath $upxDir -Force
+          $upxExe = (Get-ChildItem -Path $upxDir -Recurse -Filter "upx.exe" | Select-Object -First 1).FullName
+
+          & $upxExe --best --lzma --compress-icons=0 -o $packedExe $rawExe
+          if ($LASTEXITCODE -ne 0) { throw "UPX compression failed with exit code $LASTEXITCODE" }
+
+          & $upxExe -t $packedExe
+          if ($LASTEXITCODE -ne 0) { throw "UPX integrity test failed with exit code $LASTEXITCODE" }
+
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($packedExe)
+          if ($null -eq $icon) { throw "Failed to extract embedded icon from UPX-packed executable" }
+          $bmp = $icon.ToBitmap()
+          $centerA = $bmp.GetPixel([int]($bmp.Width / 2), [int]($bmp.Height / 2)).A
+          $cornerA = $bmp.GetPixel(0, 0).A
+          $bmp.Dispose()
+          $icon.Dispose()
+          if ($centerA -lt 200 -or $cornerA -ne 0) {
+            throw "Embedded icon verification failed after UPX packing (centerA=$centerA, cornerA=$cornerA)"
+          }
+
+          $packedBytes = (Get-Item $packedExe).Length
+          $rawMb = [math]::Round($rawBytes / 1MB, 2)
+          $packedMb = [math]::Round($packedBytes / 1MB, 2)
+          $ratio = [math]::Round(($packedBytes / $rawBytes) * 100, 1)
+
+          $summary = @(
+            "### Windows x64 Release Artifact",
+            "",
+            "| Stage | Size |",
+            "| :--- | :--- |",
+            "| Unpacked (`lovelyshell.exe`) | $rawMb MB ($rawBytes bytes) |",
+            "| UPX Packed (`lovelyshell-windows-x64.exe`) | $packedMb MB ($packedBytes bytes, $ratio%) |"
+          ) -join "`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+
+      - name: Package ZIP and Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exePath = "dist\lovelyshell-windows-x64.exe"
+          $zipPath = "dist\lovelyshell-windows-x64.zip"
+
+          $stageDir = Join-Path $env:RUNNER_TEMP "lovelyshell-zip-stage"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item $exePath (Join-Path $stageDir "lovelyshell.exe") -Force
+          Copy-Item "LICENSE" (Join-Path $stageDir "LICENSE") -Force
+          Copy-Item "README.md" (Join-Path $stageDir "README.md") -Force
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+
+          $exeHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = "$exeHash  lovelyshell-windows-x64.exe`n$zipHash  lovelyshell-windows-x64.zip`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"), $sums, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/lovelyshell-windows-x64.exe
+            dist/lovelyshell-windows-x64.zip
+            dist/SHA256SUMS.txt

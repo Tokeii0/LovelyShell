@@ -1637,6 +1637,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "vte",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1668,8 +1669,11 @@ dependencies = [
  "cpui-desktop",
  "cpui-notify",
  "lovely-config",
+ "serde",
+ "serde_json",
  "thiserror 2.0.27",
  "tracing",
+ "ureq",
  "windows-sys 0.59.0",
 ]
 

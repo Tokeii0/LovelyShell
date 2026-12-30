@@ -8,18 +8,19 @@ use lovely_config::{AppConfig, HistoryEntry, ShellKind, SnippetEntry, SshHostEnt
 use lovely_term::{GitStatusInfo, GutterCommandMark, GutterCommandStatus, PaneId};
 use lovely_ui::inline_overlays::{
     render_ai_inline_overlay, render_ai_inline_overlay_in_rect, render_gutter_menu,
-    render_search_bar, render_toast,
+    render_search_bar, render_toast, render_update_modal,
 };
 use lovely_ui::model::{
     GutterMenuState, InlineAiOverlayState, LastCommandStatus, OverlayAction, ProfileSummary,
     SearchOverlayState, SidebarAction, SidebarSection, SidebarTabSummary, SidebarUiState,
-    SidebarView, StatusbarAction, StatusbarView, TabStatusDot, TitlebarAction, TitlebarView,
-    ToastState, ToastTone, WorkspaceSummary,
+    SidebarView, StatusbarAction, StatusbarVersionBadge, StatusbarView, TabStatusDot,
+    TitlebarAction, TitlebarView, ToastState, ToastTone, UpdateModalAction, UpdateModalPhase,
+    UpdateModalState, WorkspaceSummary,
 };
 use lovely_ui::sidebar::{
     SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, render_sidebar_with_metrics,
 };
-use lovely_ui::statusbar::render_statusbar;
+use lovely_ui::statusbar::{render_statusbar, render_statusbar_with_version};
 use lovely_ui::theme_bridge::UiTokens;
 use lovely_ui::titlebar::{TitlebarUiState, render_titlebar};
 use lovely_win::SystemMetrics;
@@ -941,4 +942,214 @@ fn cpui_test_ai_inline_overlay_viewport_centering_and_two_row_layout() {
         )));
         assert!(!h.app.ai_inline.open);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Statusbar Version Badge & Software Update Modal Tests
+// ---------------------------------------------------------------------------
+
+struct StatusbarVersionTestApp {
+    view: StatusbarView,
+    version: Option<StatusbarVersionBadge>,
+    tokens: UiTokens,
+    version_clicks: usize,
+}
+
+impl App for StatusbarVersionTestApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_theme(self.tokens.to_cpui_theme());
+        ui.column()
+            .fill()
+            .bg(self.tokens.surface_bg)
+            .children(|ui| {
+                ui.column().fill().children(|_| {});
+                let (_, clicked) = render_statusbar_with_version(
+                    ui,
+                    &self.view,
+                    self.version.as_ref(),
+                    &self.tokens,
+                );
+                if clicked {
+                    self.version_clicks += 1;
+                }
+            });
+    }
+}
+
+#[test]
+fn cpui_test_statusbar_version_and_update_badge_clicks() {
+    let tokens = dark_tokens();
+    let app = StatusbarVersionTestApp {
+        view: StatusbarView {
+            cwd: Some(r"E:\LovelyShell".into()),
+            git: None,
+            profile_id: "pwsh".into(),
+            profile_name: "PowerShell 7".into(),
+            shell_kind: ShellKind::Pwsh,
+            profiles: sample_profiles(),
+            last_command: None,
+            broadcast_active: false,
+            zoom_active: false,
+            log_highlight_active: false,
+            cols: 120,
+            rows: 34,
+            encoding: "UTF-8".into(),
+            toast_text: None,
+        },
+        version: Some(StatusbarVersionBadge {
+            current_version: "0.1.0".into(),
+            available_version: None,
+            checking: false,
+        }),
+        tokens,
+        version_clicks: 0,
+    };
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1024, 240)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+    h.frame();
+
+    // 1. Quiet current version pill `v0.1.0` renders & opens update modal on click.
+    let cur_el = h.get(Role::Label, "v0.1.0");
+    h.click_at(cur_el.center());
+    assert_eq!(h.app.version_clicks, 1);
+
+    // 2. When a new release is available, accent pill `v0.2.0` replaces `v0.1.0` and is clickable.
+    h.app.version = Some(StatusbarVersionBadge {
+        current_version: "0.1.0".into(),
+        available_version: Some("0.2.0".into()),
+        checking: false,
+    });
+    h.frame();
+    assert!(h.find(Role::Label, "v0.1.0").is_none());
+    let avail_el = h.get(Role::Label, "v0.2.0");
+    h.click_at(avail_el.center());
+    assert_eq!(h.app.version_clicks, 2);
+}
+
+struct UpdateModalTestApp {
+    state: UpdateModalState,
+    tokens: UiTokens,
+    actions: Vec<UpdateModalAction>,
+}
+
+impl App for UpdateModalTestApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_theme(self.tokens.to_cpui_theme());
+        ui.column()
+            .fill()
+            .bg(self.tokens.surface_bg)
+            .children(|ui| {
+                ui.text("终端背景");
+            });
+        if let Some(act) = render_update_modal(ui, &mut self.state, &self.tokens) {
+            self.actions.push(act);
+        }
+    }
+}
+
+#[test]
+fn cpui_test_update_modal_all_phases_and_actions() {
+    let tokens = dark_tokens();
+    let mut state = UpdateModalState::new("0.1.0");
+    state.open();
+
+    let app = UpdateModalTestApp {
+        state,
+        tokens,
+        actions: Vec::new(),
+    };
+    let mut h = Harness::with(
+        Setup::new()
+            .size(960, 640)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+
+    // 1. Checking
+    h.app.state.phase = UpdateModalPhase::Checking;
+    h.frame();
+    assert!(h.find(Role::Label, "软件更新").is_some());
+    assert!(h.find(Role::Label, "正在检查更新").is_some());
+
+    // 2. UpToDate -> CheckNow
+    h.app.state.phase = UpdateModalPhase::UpToDate;
+    h.frame();
+    assert!(h.find(Role::Label, "已是最新版本").is_some());
+    h.click(Role::Button, "检查更新");
+    assert_eq!(h.app.actions.last(), Some(&UpdateModalAction::CheckNow));
+
+    // 3. Available -> OpenReleasePage & Download
+    let url = "https://github.com/Tokeii0/LovelyShell/releases/tag/v0.2.0".to_string();
+    h.app.state.phase = UpdateModalPhase::Available {
+        version: "0.2.0".into(),
+        notes: "- 终端滚动提速\n- 自动更新支持".into(),
+        html_url: url.clone(),
+        size_bytes: 14_575_206,
+    };
+    h.frame();
+    assert!(h.find(Role::Label, "v0.1.0 → v0.2.0").is_some());
+    h.click(Role::Button, "查看发布页");
+    assert_eq!(
+        h.app.actions.last(),
+        Some(&UpdateModalAction::OpenReleasePage(url))
+    );
+    h.click(Role::Button, "下载并更新");
+    assert_eq!(h.app.actions.last(), Some(&UpdateModalAction::Download));
+
+    // 4. Downloading -> CancelDownload
+    h.app.state.phase = UpdateModalPhase::Downloading {
+        version: "0.2.0".into(),
+        downloaded: 5_242_880,
+        total: Some(10_485_760),
+    };
+    h.frame();
+    assert!(h.find(Role::Label, "正在下载 v0.2.0").is_some());
+    h.click(Role::Button, "取消");
+    assert_eq!(
+        h.app.actions.last(),
+        Some(&UpdateModalAction::CancelDownload)
+    );
+
+    // 5. Verifying -> cannot dismiss via Escape
+    h.app.state.phase = UpdateModalPhase::Verifying {
+        version: "0.2.0".into(),
+    };
+    h.frame();
+    assert!(h.find(Role::Label, "正在校验文件").is_some());
+    h.key(Key::Escape);
+    assert!(
+        h.app.state.open,
+        "Verifying phase must not dismiss on Escape"
+    );
+
+    // 6. ReadyToInstall -> InstallAndRestart
+    h.app.state.phase = UpdateModalPhase::ReadyToInstall {
+        version: "0.2.0".into(),
+    };
+    h.frame();
+    assert!(h.find(Role::Label, "更新已就绪").is_some());
+    h.click(Role::Button, "立即重启更新");
+    assert_eq!(
+        h.app.actions.last(),
+        Some(&UpdateModalAction::InstallAndRestart)
+    );
+
+    // 7. Error -> Retry & Light theme render & Escape close
+    h.app.tokens = light_tokens();
+    h.app.state.phase = UpdateModalPhase::Error("连接失败".into());
+    h.frame();
+    assert!(h.find(Role::Label, "连接失败").is_some());
+    h.click(Role::Button, "重试");
+    assert_eq!(h.app.actions.last(), Some(&UpdateModalAction::CheckNow));
+
+    h.key(Key::Escape);
+    assert!(!h.app.state.open);
+    assert_eq!(h.app.actions.last(), Some(&UpdateModalAction::Close));
 }

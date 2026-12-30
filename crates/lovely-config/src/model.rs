@@ -456,6 +456,8 @@ pub struct WindowConfig {
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for WindowConfig {
@@ -468,6 +470,7 @@ impl Default for WindowConfig {
             quake_hotkey: default_quake_hotkey(),
             minimize_to_tray: true,
             start_minimized: false,
+            check_updates_on_startup: true,
         }
     }
 }

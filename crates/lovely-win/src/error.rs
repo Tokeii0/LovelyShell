@@ -23,6 +23,9 @@ pub enum WinError {
     /// Failed to open a URL, path, or external editor.
     #[error("打开失败: {0}")]
     OpenFailed(String),
+    /// Default terminal registration or COM handoff error.
+    #[error("默认终端错误: {0}")]
+    DefaultTerminal(String),
     /// Underlying I/O error.
     #[error("I/O 错误: {0}")]
     Io(#[from] std::io::Error),

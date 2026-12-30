@@ -16,8 +16,8 @@ use lovely_ui::split_view::{
     SplitDragState, render_split_tree, render_split_tree_with_wallpaper,
 };
 use lovely_ui::terminal_view::{
-    PanePaintJob, TerminalViewState, WallpaperBackdrop, paint_terminal_pane,
-    render_terminal_pane_slot,
+    PanePaintJob, TerminalViewState, WallpaperBackdrop, compute_scrollbar_geometry,
+    compute_wheel_lines_down, paint_terminal_pane, render_terminal_pane_slot,
 };
 use lovely_ui::theme_bridge::{UiTokens, apply_runtime_fonts, build_font_set};
 
@@ -1057,4 +1057,160 @@ fn cpui_test_native_vector_folder_and_clock_prompt_glyphs_across_dpi_scales() {
             "scale={scale}: expected crisp vector U+F07B closed folder, got fg={closed_fg}"
         );
     }
+}
+
+#[test]
+fn cpui_test_scrollbar_drag_track_click_zero_lag_wheel_and_snapshot_cache() {
+    let cfg = AppConfig::default();
+    let palette = cfg.theme();
+    let tokens = UiTokens::from_palette(&palette);
+
+    let pane_id = PaneId::new();
+    let session = TerminalSession::new_headless(80, 20);
+    for i in 0..80 {
+        session.feed_bytes(format!("scroll line {i:03} — lovelyshell scrollback test\r\n").as_bytes());
+    }
+
+    let app = SinglePaneApp {
+        meta: make_meta(pane_id, 401, true),
+        session,
+        state: TerminalViewState::new(),
+        tokens,
+        palette,
+        paint_job: None,
+        actions: Vec::new(),
+        input_blocked: false,
+        wallpaper: None,
+        pending_font_swap: None,
+        last_font_swap_ok: None,
+    };
+
+    let width = 800u32;
+    let height = 440u32;
+    let setup = Setup::new()
+        .size(width, height)
+        .theme(tokens.to_cpui_theme())
+        .fonts(build_font_set())
+        .motion(false);
+    let mut h = Harness::with(setup, app);
+    h.frame();
+    h.frame();
+
+    let initial_snap = Arc::clone(&h.app.paint_job.as_ref().unwrap().snapshot);
+    let history = initial_snap.history_size;
+    assert!(history >= 40, "expected >=40 scrollback lines, got {history}");
+    assert_eq!(initial_snap.display_offset, 0);
+
+    // 1. Snapshot revision cache: moving pointer across terminal without session changes
+    //    must reuse the exact same cached `Arc<TerminalSnapshot>` (`Arc::ptr_eq`).
+    h.move_to((260.0, 200.0));
+    h.frame();
+    let after_move_snap = Arc::clone(&h.app.paint_job.as_ref().unwrap().snapshot);
+    assert!(
+        Arc::ptr_eq(&initial_snap, &after_move_snap),
+        "pointer movement without session revision change must reuse cached Arc<TerminalSnapshot>"
+    );
+
+    // 2. Scrollbar thumb drag: grab bottom thumb and drag upward (leaving the 14px strip
+    //    horizontally!) -> jumps smoothly to top (`history_size`) with ZERO text selection!
+    let pane_rect = Rect::new(0.0, 0.0, width as f32, height as f32);
+    let sb = compute_scrollbar_geometry(pane_rect, history, initial_snap.rows, 0)
+        .expect("scrollbar geometry active");
+    let thumb_cx = sb.hit_rect.x + sb.hit_rect.w * 0.5;
+    let thumb_cy = sb.thumb_y + sb.thumb_h * 0.5;
+
+    h.app.actions.clear();
+    h.move_to((thumb_cx, thumb_cy));
+    assert!(h.app.state.scrollbar_hovered, "hovering scrollbar strip must highlight thumb");
+    h.drag_at((thumb_cx, thumb_cy), (thumb_cx - 140.0, 4.0));
+    assert!(!h.app.state.scrollbar_dragging, "release must end scrollbar drag");
+    assert_eq!(
+        h.app.session.snapshot().display_offset,
+        history,
+        "dragging thumb to top must reach history_size"
+    );
+    assert_eq!(
+        h.app.paint_job.as_ref().unwrap().snapshot.display_offset,
+        history,
+        "paint_job snapshot must reflect scrolled offset on the exact same frame"
+    );
+    assert!(
+        !h.app
+            .actions
+            .iter()
+            .any(|a| matches!(a, TerminalPaneAction::StartSelection { .. })),
+        "dragging scrollbar thumb must NEVER start text selection"
+    );
+
+    // Drag thumb back down to the bottom (again horizontally outside the 14px strip).
+    let sb_top = compute_scrollbar_geometry(pane_rect, history, initial_snap.rows, history)
+        .expect("top scrollbar geometry");
+    let top_thumb_cy = sb_top.thumb_y + sb_top.thumb_h * 0.5;
+    h.drag_at((thumb_cx, top_thumb_cy), (thumb_cx - 120.0, height as f32 - 4.0));
+    assert_eq!(
+        h.app.session.snapshot().display_offset,
+        0,
+        "dragging thumb back down must return to live bottom (0)"
+    );
+
+    // 3. Scrollbar track click: click near top of scrollbar track -> jumps toward top of history!
+    h.click_at((thumb_cx, sb.track_y + 6.0));
+    let after_track = h.app.session.snapshot().display_offset;
+    assert!(
+        after_track > history * 3 / 4,
+        "clicking near top of track must jump near history_size ({after_track}/{history})"
+    );
+    h.app.session.scroll_to_display_offset(0);
+    h.frame();
+
+    // 4. Zero-lag wheel scroll & multi-notch speed:
+    //    (a) Pure helper verifies proportional scaling for 1 notch vs 4 notches.
+    let mut acc = 0.0;
+    let one_notch = compute_wheel_lines_down(-54.0, true, 21.0, &mut acc);
+    let four_notches = compute_wheel_lines_down(-216.0, true, 21.0, &mut acc);
+    assert_eq!(one_notch, -3, "1 Windows wheel notch should scroll 3 lines");
+    assert!(
+        four_notches <= -10,
+        "4 fast wheel notches must scale proportionally (>3 lines), got {four_notches}"
+    );
+
+    //    (b) Live harness wheel scroll updates both session and paint_job in the SAME frame
+    //        and emits NO duplicate `ScrollDelta` action.
+    h.app.actions.clear();
+    h.move_to((260.0, 200.0));
+    h.scroll_at((260.0, 200.0), 0.0, -180.0);
+    let scrolled_offset = h.app.session.snapshot().display_offset;
+    assert!(
+        scrolled_offset >= 6,
+        "fast multi-line wheel scroll must advance >3 lines immediately, got {scrolled_offset}"
+    );
+    assert_eq!(
+        h.app.paint_job.as_ref().unwrap().snapshot.display_offset,
+        scrolled_offset,
+        "paint_job must already hold the newly scrolled snapshot on the same frame"
+    );
+    assert!(
+        !h.app
+            .actions
+            .iter()
+            .any(|a| matches!(a, TerminalPaneAction::ScrollDelta { .. })),
+        "synchronous scroll must not emit duplicate ScrollDelta action"
+    );
+
+    // 5. 1-pass pre-tinted opaque wallpaper fast-path (`tint.a == 0.0`, full coverage) renders cleanly!
+    h.app.wallpaper = Some(make_gradient_wallpaper(
+        width,
+        height,
+        (0.0, 0.0),
+        1.0,
+        cpui::Color::hex(0x000000).alpha(0.0),
+        10,
+    ));
+    h.frame();
+    let px_a = pixel_rgb(&h.snapshot().pixels, width as usize, 60, 300);
+    let px_b = pixel_rgb(&h.snapshot().pixels, width as usize, 600, 300);
+    assert_ne!(
+        px_a, px_b,
+        "1-pass opaque pre-tinted wallpaper fast-path must blit gradient cleanly"
+    );
 }

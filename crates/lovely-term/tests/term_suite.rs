@@ -12,14 +12,17 @@ use lovely_config::{
 use lovely_term::{
     BASH_INIT_SCRIPT, ClosePaneResult, FocusDirection, GutterCommandStatus, InputModifiers,
     LeafPersistInfo, LinkTarget, LogHighlighter, MouseAction, MouseButton, OscEvent,
-    OscInterceptor, PWSH_INIT_SCRIPT, PaneId, RectF, SearchState, SelectionType, SessionOptions,
-    Side, SplitAxis, SplitNode, SplitterPath, TermColor, TermKey, TermModeFlags, TermWakeupEvent,
-    TerminalSession, ZSH_RC_SCRIPT, build_cmd_prompt_env, detect_link_at, detect_links_in_line,
-    encode_alternate_scroll, encode_focus, encode_key, encode_mouse_sgr, encode_paste,
-    encode_prompt_prefix_hex, parse_osc7_cwd, parse_porcelain_v2, prepare_launch_in_dir,
-    prepare_launch_in_dir_with_prompt, query_git_status, sync_prompt_env_file_in_dir,
-    truncate_tail_utf8, unescape_osc633_e,
+    OscInterceptor, PTY_SIGNAL_RESIZE_WINDOW, PTY_SIGNAL_SHOWHIDE_WINDOW, PWSH_INIT_SCRIPT, PaneId,
+    RectF, SearchState, SelectionType, SessionOptions, Side, SplitAxis, SplitNode, SplitterPath,
+    TermColor, TermKey, TermModeFlags, TermWakeupEvent, TerminalSession, ZSH_RC_SCRIPT,
+    build_cmd_prompt_env, detect_link_at, detect_links_in_line, encode_alternate_scroll,
+    encode_focus, encode_key, encode_mouse_sgr, encode_paste, encode_prompt_prefix_hex,
+    encode_pty_signal_resize, encode_pty_signal_showhide, parse_osc7_cwd, parse_porcelain_v2,
+    prepare_launch_in_dir, prepare_launch_in_dir_with_prompt, query_git_status,
+    sync_prompt_env_file_in_dir, truncate_tail_utf8, unescape_osc633_e,
 };
+#[cfg(windows)]
+use lovely_term::AttachedConPtyHandles;
 use uuid::Uuid;
 
 #[test]
@@ -301,6 +304,123 @@ fn log_highlighter_colors_cjk_lines_and_pauses_on_alt_screen() {
     let alt_snap = session.snapshot();
     assert!(alt_snap.mode.alt_screen);
     assert!(alt_snap.cells.iter().all(|c| c.highlight.is_none()));
+}
+
+#[test]
+fn scroll_to_display_offset_and_boundary_noops_avoid_spurious_revision_bumps() {
+    let session = TerminalSession::new_headless(40, 5);
+    for i in 0..25 {
+        session.feed_bytes(format!("line {i:02}\r\n").as_bytes());
+    }
+
+    let snap = session.snapshot();
+    let history = snap.history_size;
+    assert!(history >= 15, "expected substantial scrollback, got {history}");
+    assert_eq!(snap.display_offset, 0);
+
+    // At bottom (offset 0), scrolling down or jumping to 0 must be a no-op with no revision bump.
+    let rev0 = session.revision();
+    assert!(!session.scroll_display(0));
+    assert!(!session.scroll_display(-3));
+    assert!(!session.scroll_to_display_offset(0));
+    assert_eq!(session.revision(), rev0);
+
+    // Jump into the middle of scrollback.
+    assert!(session.scroll_to_display_offset(7));
+    let rev1 = session.revision();
+    assert!(rev1 > rev0);
+    assert_eq!(session.snapshot().display_offset, 7);
+
+    // Calling again with same offset is a no-op.
+    assert!(!session.scroll_to_display_offset(7));
+    assert_eq!(session.revision(), rev1);
+
+    // Clamping above `history_size` lands exactly at `history_size` (top).
+    assert!(session.scroll_to_display_offset(history + 999));
+    let rev2 = session.revision();
+    assert!(rev2 > rev1);
+    assert_eq!(session.snapshot().display_offset, history);
+
+    // Scrolling further up past top returns `false` without bumping revision.
+    assert!(!session.scroll_display(5));
+    assert!(!session.scroll_to_display_offset(history + 50));
+    assert_eq!(session.revision(), rev2);
+
+    // Jump directly back to bottom (0).
+    assert!(session.scroll_to_display_offset(0));
+    assert_eq!(session.snapshot().display_offset, 0);
+}
+
+#[test]
+fn log_highlighter_scratch_buffer_blank_rows_and_prefilter_equivalence() {
+    let mut rules = default_log_highlight_rules();
+    // Add a custom arbitrary regex rule (non-prefilterable) + a plain-literal custom rule
+    // to verify zero false negatives across both pre-filtered and fallback rules.
+    rules.push(lovely_config::LogHighlightRule {
+        id: "custom-bracket".into(),
+        name: "方括号标签".into(),
+        pattern: r"\[[A-Z]{2,4}\]".into(),
+        enabled: true,
+        fg: Some("#C678DD".into()),
+        bg: None,
+        bold: false,
+        whole_line: false,
+    });
+    rules.push(lovely_config::LogHighlightRule {
+        id: "custom-literal".into(),
+        name: "超时".into(),
+        pattern: r"(?i)timeout".into(),
+        enabled: true,
+        fg: Some("#FF9E64".into()),
+        bg: None,
+        bold: true,
+        whole_line: false,
+    });
+
+    let hl = LogHighlighter::new(&rules);
+    let make_row = |s: &str, width: usize| -> Vec<lovely_term::RenderCell> {
+        let mut cells = vec![lovely_term::RenderCell::default(); width];
+        for (i, ch) in s.chars().enumerate().take(width) {
+            cells[i].c = ch;
+        }
+        cells
+    };
+
+    let sample_rows = [
+        "",
+        "     \t   ",
+        "plain shell output with no matches at all",
+        "2026-12-30T12:34:56Z ERROR HTTP/1.1 503 from 10.0.0.1:443",
+        "WARN status=404 [API] Timeout occurred",
+        "INFO DEBUG ok trace",
+    ];
+
+    let mut line_buf = String::new();
+    let mut col_map = Vec::new();
+    for &sample in &sample_rows {
+        let mut via_alloc = make_row(sample, 80);
+        let mut via_scratch = make_row(sample, 80);
+        hl.highlight_row_cells(&mut via_alloc);
+        hl.highlight_row_cells_with_scratch(&mut via_scratch, &mut line_buf, &mut col_map);
+        assert_eq!(
+            via_alloc, via_scratch,
+            "scratch path must match allocating path bit-for-bit on `{sample}`"
+        );
+    }
+
+    // Verify blank & plain rows stay completely unhighlighted, while all rule types matched.
+    let mut blank = make_row("   ", 40);
+    hl.highlight_row_cells_with_scratch(&mut blank, &mut line_buf, &mut col_map);
+    assert!(blank.iter().all(|c| c.highlight.is_none()));
+
+    let mut rich = make_row("2026-12-30T12:34:56Z ERROR HTTP/1.1 503 10.0.0.1 [API] Timeout", 80);
+    hl.highlight_row_cells_with_scratch(&mut rich, &mut line_buf, &mut col_map);
+    assert!(rich[0].highlight.is_some()); // timestamp
+    assert!(rich[21].highlight.is_some()); // ERROR
+    assert!(rich[27].highlight.is_some()); // HTTP/1.1 503
+    assert!(rich[40].highlight.is_some()); // 10.0.0.1
+    assert!(rich[49].highlight.is_some()); // [API]
+    assert!(rich[55].highlight.is_some()); // Timeout
 }
 
 #[test]
@@ -1280,5 +1400,356 @@ fn live_powershell_conpty_custom_prefix_and_live_hot_reload() {
         t0.elapsed() < Duration::from_secs(4),
         "PowerShell ConPTY teardown took too long: {:?}",
         t0.elapsed()
+    );
+}
+
+#[cfg(windows)]
+fn create_win32_anonymous_pipe() -> (std::fs::File, std::fs::File) {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+
+    let mut read_h: HANDLE = std::ptr::null_mut();
+    let mut write_h: HANDLE = std::ptr::null_mut();
+    // SAFETY: Valid writable out-pointers; default security attributes; 64 KiB pipe buffer.
+    let ok = unsafe { CreatePipe(&mut read_h, &mut write_h, std::ptr::null(), 65536) };
+    assert_ne!(
+        ok,
+        0,
+        "CreatePipe failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: Both pipe handles are freshly created and uniquely owned.
+    let read_file = unsafe { std::fs::File::from_raw_handle(read_h as _) };
+    let write_file = unsafe { std::fs::File::from_raw_handle(write_h as _) };
+    (read_file, write_file)
+}
+
+#[cfg(windows)]
+#[test]
+fn attached_conpty_signal_packets_vt_loopback_osc_and_deadlock_free_teardown() {
+    use std::io::{Read, Write};
+    use std::os::windows::io::OwnedHandle;
+    use std::sync::Mutex;
+
+    // Pure wire-format assertions first.
+    assert_eq!(PTY_SIGNAL_SHOWHIDE_WINDOW, 1);
+    assert_eq!(PTY_SIGNAL_RESIZE_WINDOW, 8);
+    assert_eq!(encode_pty_signal_showhide(true), [1, 0, 1, 0]);
+    assert_eq!(encode_pty_signal_showhide(false), [1, 0, 0, 0]);
+    assert_eq!(
+        encode_pty_signal_resize(0x0123, 0x0456),
+        [8, 0, 0x23, 0x01, 0x56, 0x04]
+    );
+
+    let (mut term_in_read, term_in_write) = create_win32_anonymous_pipe();
+    let (term_out_read, mut term_out_write) = create_win32_anonymous_pipe();
+    let (mut signal_read, signal_write) = create_win32_anonymous_pipe();
+    let (mut ref_read, ref_write) = create_win32_anonymous_pipe();
+
+    let events: Arc<Mutex<Vec<TermWakeupEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    let pane_id = PaneId::new();
+
+    let session = TerminalSession::attach_handoff_with_id(
+        pane_id,
+        AttachedConPtyHandles {
+            term_in_write,
+            term_out_read,
+            signal_write,
+            reference: OwnedHandle::from(ref_write),
+            server_proc: None,
+            client_proc: None,
+            title: Some("Windows Command Prompt".to_string()),
+            initial_cols: 96,
+            initial_rows: 28,
+        },
+        SessionOptions::default(),
+        Arc::new(move |ev| {
+            events_cb.lock().expect("events lock").push(ev);
+        }),
+    )
+    .expect("attach_handoff_with_id should succeed");
+
+    assert_eq!(session.pane_id(), pane_id);
+    assert_eq!(session.title().as_deref(), Some("Windows Command Prompt"));
+    let init_snap = session.snapshot();
+    assert_eq!(init_snap.cols, 96);
+    assert_eq!(init_snap.rows, 28);
+    assert_eq!(init_snap.title.as_deref(), Some("Windows Command Prompt"));
+
+    // 1. Verify initial SHOWHIDE (4 bytes) + RESIZE (6 bytes) packets in exact little-endian order.
+    let mut show_pkt = [0u8; 4];
+    signal_read
+        .read_exact(&mut show_pkt)
+        .expect("read initial SHOWHIDE signal");
+    assert_eq!(show_pkt, [1, 0, 1, 0]);
+
+    let mut init_resize_pkt = [0u8; 6];
+    signal_read
+        .read_exact(&mut init_resize_pkt)
+        .expect("read initial RESIZE signal");
+    assert_eq!(init_resize_pkt, encode_pty_signal_resize(96, 28));
+
+    // 2. Verify subsequent `resize()` sends exact 6-byte LE packet and skips no-op duplicates.
+    session.resize(132, 42);
+    session.resize(132, 42); // no-op: must not emit a duplicate packet
+    session.resize(100, 30);
+
+    let mut resize1 = [0u8; 6];
+    signal_read
+        .read_exact(&mut resize1)
+        .expect("read first resize packet");
+    assert_eq!(resize1, encode_pty_signal_resize(132, 42));
+
+    let mut resize2 = [0u8; 6];
+    signal_read
+        .read_exact(&mut resize2)
+        .expect("read second resize packet");
+    assert_eq!(resize2, encode_pty_signal_resize(100, 30));
+
+    // 3. Verify VT output -> Term + OSC 7 / OSC 2 / OSC 133 + `Event::PtyWrite` (`\x1b[6n`) loopback.
+    term_out_write
+        .write_all(
+            b"\x1b]2;Attached PowerShell\x07\
+              \x1b]7;file://LOCAL/E:/LovelyShell\x07\
+              \x1b]133;A\x07PS> \x1b]133;B\x07HANDOFF_VT_OK\r\n\
+              \x1b[6n",
+        )
+        .expect("write VT/OSC stream to term_out_write");
+    term_out_write.flush().expect("flush term_out_write");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let snap = session.snapshot();
+        if snap.title.as_deref() == Some("Attached PowerShell")
+            && snap.cwd.as_deref() == Some(r"E:\LovelyShell")
+            && (0..snap.rows).any(|r| snap.line_text(r).contains("HANDOFF_VT_OK"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let snap = session.snapshot();
+    assert_eq!(snap.title.as_deref(), Some("Attached PowerShell"));
+    assert_eq!(snap.cwd.as_deref(), Some(r"E:\LovelyShell"));
+    assert!(session.shell_integration_active());
+    assert!(
+        (0..snap.rows).any(|r| snap.line_text(r).contains("HANDOFF_VT_OK")),
+        "expected VT payload rendered in snapshot"
+    );
+
+    // Read the automatic `\x1b[6n` DSR cursor-position reply (`\x1b[2;1R`) + explicit user input.
+    session.write_bytes(b"USER_KEYSTROKES\r");
+    let mut in_buf = Vec::new();
+    let mut tmp = [0u8; 64];
+    let in_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < in_deadline {
+        let n = term_in_read
+            .read(&mut tmp)
+            .expect("read loopback bytes from term_in_read");
+        assert!(n > 0, "unexpected EOF on term_in_read");
+        in_buf.extend_from_slice(&tmp[..n]);
+        if String::from_utf8_lossy(&in_buf).contains("USER_KEYSTROKES\r") {
+            break;
+        }
+    }
+    let in_str = String::from_utf8_lossy(&in_buf);
+    assert!(
+        in_str.contains("\x1b[") && in_str.contains('R'),
+        "expected Event::PtyWrite DSR cursor report on term_in_read, got: {in_str:?}"
+    );
+    assert!(
+        in_str.contains("USER_KEYSTROKES\r"),
+        "expected write_bytes payload on term_in_read, got: {in_str:?}"
+    );
+
+    // 4. Verify deadlock-free teardown order:
+    //    `term_in_write` closes -> `reference` closes -> `signal_write` closes ->
+    //    mock OpenConsole writes final output WHILE reader is STILL draining -> drops `term_out_write`.
+    let mock_openconsole = std::thread::spawn(move || {
+        let mut drain = [0u8; 16];
+        // Wait for `term_in_write` to close.
+        while matches!(term_in_read.read(&mut drain), Ok(n) if n > 0) {}
+        // Wait for `reference` to close.
+        while matches!(ref_read.read(&mut drain), Ok(n) if n > 0) {}
+        // Wait for `signal_write` to close.
+        while matches!(signal_read.read(&mut drain), Ok(n) if n > 0) {}
+        // Write final flush AFTER all control/input pipes closed (must not deadlock!).
+        let _ = term_out_write.write_all(b"FINAL_DRAIN_OK\r\n");
+        let _ = term_out_write.flush();
+        drop(term_out_write);
+    });
+
+    let t0 = Instant::now();
+    session.kill_and_wait();
+    mock_openconsole.join().expect("mock OpenConsole thread exited");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "attached ConPTY teardown took too long: {:?}",
+        t0.elapsed()
+    );
+
+    assert!(session.is_exited());
+    let final_snap = session.snapshot();
+    assert!(final_snap.exited);
+    assert!(
+        (0..final_snap.rows).any(|r| final_snap.line_text(r).contains("FINAL_DRAIN_OK")),
+        "reader thread must drain remaining output during teardown"
+    );
+    assert!(
+        events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .any(|ev| matches!(ev, TermWakeupEvent::Exited { pane_id: id, .. } if *id == pane_id)),
+        "expected TermWakeupEvent::Exited after teardown"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn attached_conpty_default_dims_client_exit_code_and_force_terminate_on_drop() {
+    use std::io::Read;
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // Part A: Zero initial_cols/rows fallback (120x30), blank title normalization, and real
+    // `client_proc` exit code (42) collection via `WaitForSingleObject` + `GetExitCodeProcess`.
+    let (mut term_in_read, term_in_write) = create_win32_anonymous_pipe();
+    let (term_out_read, term_out_write) = create_win32_anonymous_pipe();
+    let (mut signal_read, signal_write) = create_win32_anonymous_pipe();
+    let (_ref_read, ref_write) = create_win32_anonymous_pipe();
+
+    let mut exited_child = Command::new(r"C:\Windows\System32\cmd.exe")
+        .args(["/C", "exit", "42"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cmd /C exit 42");
+    let status = exited_child.wait().expect("wait cmd /C exit 42");
+    assert_eq!(status.code(), Some(42));
+    let client_handle = OwnedHandle::from(exited_child);
+
+    let exited_code_ev: Arc<Mutex<Option<Option<u32>>>> = Arc::new(Mutex::new(None));
+    let exited_code_cb = Arc::clone(&exited_code_ev);
+
+    let session = TerminalSession::attach_handoff(
+        AttachedConPtyHandles {
+            term_in_write,
+            term_out_read,
+            signal_write,
+            reference: OwnedHandle::from(ref_write),
+            server_proc: None,
+            client_proc: Some(client_handle),
+            title: Some("   ".to_string()),
+            initial_cols: 0,
+            initial_rows: 0,
+        },
+        SessionOptions::default(),
+        Arc::new(move |ev| {
+            if let TermWakeupEvent::Exited { exit_code, .. } = ev {
+                *exited_code_cb.lock().expect("lock") = Some(exit_code);
+            }
+        }),
+    )
+    .expect("attach_handoff with default dims");
+
+    // Verify 120x30 default dimensions & blank title -> None.
+    assert_eq!(session.title(), None);
+    let snap = session.snapshot();
+    assert_eq!(snap.cols, 120);
+    assert_eq!(snap.rows, 30);
+
+    let mut show_pkt = [0u8; 4];
+    signal_read.read_exact(&mut show_pkt).expect("read show");
+    assert_eq!(show_pkt, [1, 0, 1, 0]);
+    let mut resize_pkt = [0u8; 6];
+    signal_read.read_exact(&mut resize_pkt).expect("read default resize");
+    assert_eq!(resize_pkt, encode_pty_signal_resize(120, 30));
+
+    // Close `term_out_write` to signal natural ConPTY EOF.
+    drop(term_out_write);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !session.is_exited() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(session.is_exited());
+    assert_eq!(session.exit_code(), Some(42));
+    assert_eq!(*exited_code_ev.lock().expect("lock"), Some(Some(42)));
+
+    let t0 = Instant::now();
+    drop(session);
+    // Confirm `term_in_read` reached EOF cleanly after drop.
+    let mut b = [0u8; 4];
+    assert_eq!(term_in_read.read(&mut b).unwrap_or(0), 0);
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Part B: Dropping an attached session with a still-running external client terminates it
+    // cleanly on force-close without hanging.
+    let (_in_r2, in_w2) = create_win32_anonymous_pipe();
+    let (out_r2, out_w2) = create_win32_anonymous_pipe();
+    let (mut sig_r2, sig_w2) = create_win32_anonymous_pipe();
+    let (_ref_r2, ref_w2) = create_win32_anonymous_pipe();
+
+    let sleeping = Command::new(r"C:\Windows\System32\PING.EXE")
+        .args(["-n", "30", "127.0.0.1"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ping sleeper");
+    let sleeping_handle = OwnedHandle::from(sleeping);
+    let sleeping_check = sleeping_handle
+        .try_clone()
+        .expect("duplicate handle to observe termination");
+
+    let session2 = TerminalSession::attach_handoff(
+        AttachedConPtyHandles {
+            term_in_write: in_w2,
+            term_out_read: out_r2,
+            signal_write: sig_w2,
+            reference: OwnedHandle::from(ref_w2),
+            server_proc: None,
+            client_proc: Some(sleeping_handle),
+            title: Some("ping".to_string()),
+            initial_cols: 80,
+            initial_rows: 24,
+        },
+        SessionOptions::default(),
+        Arc::new(|_| {}),
+    )
+    .expect("attach_handoff sleeper");
+
+    let closer = std::thread::spawn(move || {
+        let mut buf = [0u8; 32];
+        while matches!(sig_r2.read(&mut buf), Ok(n) if n > 0) {}
+        drop(out_w2);
+    });
+
+    let t1 = Instant::now();
+    drop(session2);
+    closer.join().expect("closer thread exited");
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "force-close teardown took too long: {:?}",
+        t1.elapsed()
+    );
+
+    // SAFETY: `sleeping_check` is a valid duplicated process handle.
+    let wait = unsafe { WaitForSingleObject(sleeping_check.as_raw_handle() as HANDLE, 2000) };
+    assert_eq!(
+        wait, WAIT_OBJECT_0,
+        "expected still-running client_proc to be terminated cleanly on drop"
     );
 }

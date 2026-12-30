@@ -7,11 +7,12 @@ use lovely_term::GutterCommandStatus;
 
 use crate::model::{
     GutterMenuState, InlineAiOverlayState, LastCommandStatus, OverlayAction, SearchOverlayState,
-    ToastState, ToastTone,
+    ToastState, ToastTone, UpdateModalAction, UpdateModalPhase, UpdateModalState,
 };
 use crate::theme_bridge::UiTokens;
 use crate::widgets::{
-    hairline_divider, icon_button, keycap_badge, pill_button, rect_contains, status_dot,
+    hairline_divider, icon_button, keycap_badge, modal_backdrop, modal_card, pill_button,
+    rect_contains, status_dot,
 };
 
 // ---------------------------------------------------------------------------
@@ -682,4 +683,423 @@ pub fn render_toast(ui: &mut Ui<'_>, toast: &ToastState, tokens: &UiTokens) {
                 });
             });
     });
+}
+
+// ---------------------------------------------------------------------------
+// 5. Software Update Modal (GitHub Releases Auto-Updater)
+// ---------------------------------------------------------------------------
+
+fn format_version_v(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        "v0.0.0".into()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+fn format_mb(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    format!("{mb:.1} MB")
+}
+
+/// Render the centered Win11 software update modal covering all updater lifecycle phases.
+pub fn render_update_modal(
+    ui: &mut Ui<'_>,
+    state: &mut UpdateModalState,
+    tokens: &UiTokens,
+) -> Option<UpdateModalAction> {
+    if !state.open {
+        return None;
+    }
+
+    let can_dismiss = !matches!(state.phase, UpdateModalPhase::Verifying { .. });
+    if can_dismiss && ui.take_key(Key::Escape) {
+        state.close();
+        return Some(UpdateModalAction::Close);
+    }
+
+    let mut action: Option<UpdateModalAction> = None;
+    let cur_v = format_version_v(&state.current_version);
+    let phase = state.phase.clone();
+
+    let ((), clicked_outside) = ui.key("overlay-update-modal", |ui| {
+        modal_backdrop(ui, tokens, None, |ui| {
+            modal_card(ui, 440.0, 400.0, tokens, |ui| {
+                // Header: title + current version pill + close icon button
+                ui.row()
+                    .w_fill()
+                    .px(16)
+                    .py(12)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text("软件更新")
+                            .text_size(14)
+                            .font_semibold()
+                            .text_color(tokens.fg_primary);
+                        ui.row()
+                            .px(6)
+                            .py(2)
+                            .rounded(tokens.radius_sm)
+                            .bg(tokens.panel_bg)
+                            .border(1, tokens.border)
+                            .children(|ui| {
+                                ui.text(&cur_v)
+                                    .mono()
+                                    .text_size(11)
+                                    .text_color(tokens.fg_secondary);
+                            });
+                        ui.spacer();
+                        if can_dismiss
+                            && icon_button(ui, IconName::Close, "关闭", false, tokens).clicked()
+                        {
+                            action = Some(UpdateModalAction::Close);
+                        }
+                    });
+
+                hairline_divider(ui, tokens);
+
+                // Phase body
+                ui.column()
+                    .w_fill()
+                    .px(16)
+                    .py(14)
+                    .gap(10)
+                    .children(|ui| match &phase {
+                        UpdateModalPhase::Idle => {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.icon(IconName::Info)
+                                    .size(15)
+                                    .text_color(tokens.accent);
+                                ui.text(format!("当前版本 {cur_v}"))
+                                    .text_size(13)
+                                    .text_color(tokens.fg_primary);
+                            });
+                        }
+                        UpdateModalPhase::Checking => {
+                            ui.row()
+                                .w_fill()
+                                .py(8)
+                                .gap(10)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.spinner().size(16);
+                                    ui.text("正在检查更新")
+                                        .text_size(13)
+                                        .text_color(tokens.fg_secondary);
+                                });
+                        }
+                        UpdateModalPhase::UpToDate => {
+                            ui.row()
+                                .w_fill()
+                                .py(6)
+                                .gap(8)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::Check)
+                                        .size(16)
+                                        .text_color(tokens.success);
+                                    ui.text("已是最新版本")
+                                        .text_size(13)
+                                        .font_medium()
+                                        .text_color(tokens.fg_primary);
+                                });
+                        }
+                        UpdateModalPhase::Available {
+                            version,
+                            notes,
+                            size_bytes,
+                            ..
+                        } => {
+                            let next_v = format_version_v(version);
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.icon(IconName::Download)
+                                    .size(15)
+                                    .text_color(tokens.accent);
+                                ui.text(format!("{cur_v} → {next_v}"))
+                                    .mono()
+                                    .text_size(13)
+                                    .font_semibold()
+                                    .text_color(tokens.fg_primary);
+                                ui.spacer();
+                                if *size_bytes > 0 {
+                                    ui.text(format_mb(*size_bytes))
+                                        .mono()
+                                        .text_size(11.5)
+                                        .text_color(tokens.fg_muted);
+                                }
+                            });
+
+                            if !notes.trim().is_empty() {
+                                ui.scroll()
+                                    .w_fill()
+                                    .max_h(160)
+                                    .scrollbar_gutter()
+                                    .p(10)
+                                    .rounded(tokens.radius_md)
+                                    .bg(tokens.panel_bg)
+                                    .border(1, tokens.border)
+                                    .children(|ui| {
+                                        ui.text(notes.trim())
+                                            .text_size(12)
+                                            .text_color(tokens.fg_secondary);
+                                    });
+                            }
+                        }
+                        UpdateModalPhase::Downloading {
+                            version,
+                            downloaded,
+                            total,
+                        } => {
+                            let next_v = format_version_v(version);
+                            let frac = total
+                                .filter(|&t| t > 0)
+                                .map(|t| (*downloaded as f64 / t as f64).clamp(0.0, 1.0));
+                            let readout = match (total.filter(|&t| t > 0), frac) {
+                                (Some(t), Some(f)) => {
+                                    let pct = (f * 100.0).round() as u32;
+                                    format!("{} / {} · {pct}%", format_mb(*downloaded), format_mb(t))
+                                }
+                                _ => format_mb(*downloaded),
+                            };
+
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(format!("正在下载 {next_v}"))
+                                    .text_size(12.5)
+                                    .text_color(tokens.fg_primary);
+                                ui.spacer();
+                                ui.text(&readout)
+                                    .mono()
+                                    .text_size(11.5)
+                                    .text_color(tokens.fg_secondary);
+                            });
+
+                            ui.progress(frac).aria_label("下载进度");
+                        }
+                        UpdateModalPhase::Verifying { .. } => {
+                            ui.row()
+                                .w_fill()
+                                .py(8)
+                                .gap(10)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.spinner().size(16);
+                                    ui.text("正在校验文件")
+                                        .text_size(13)
+                                        .text_color(tokens.fg_secondary);
+                                });
+                        }
+                        UpdateModalPhase::ReadyToInstall { version } => {
+                            let next_v = format_version_v(version);
+                            ui.row()
+                                .w_fill()
+                                .py(6)
+                                .gap(8)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::Check)
+                                        .size(16)
+                                        .text_color(tokens.success);
+                                    ui.text("更新已就绪")
+                                        .text_size(13)
+                                        .font_medium()
+                                        .text_color(tokens.fg_primary);
+                                    ui.spacer();
+                                    ui.text(&next_v)
+                                        .mono()
+                                        .text_size(11.5)
+                                        .text_color(tokens.accent);
+                                });
+                        }
+                        UpdateModalPhase::Error(msg) => {
+                            ui.row()
+                                .w_fill()
+                                .p(10)
+                                .gap(8)
+                                .items_center()
+                                .rounded(tokens.radius_md)
+                                .bg(tokens.error.alpha(0.10))
+                                .border(1, tokens.error.alpha(0.35))
+                                .children(|ui| {
+                                    ui.icon(IconName::Error)
+                                        .size(15)
+                                        .text_color(tokens.error);
+                                    ui.text(msg)
+                                        .text_size(12.5)
+                                        .text_color(tokens.error);
+                                });
+                        }
+                    });
+
+                // Footer action bar (hidden while Verifying so user cannot interrupt SHA-256 verification)
+                if !matches!(phase, UpdateModalPhase::Verifying { .. }) {
+                    hairline_divider(ui, tokens);
+
+                    ui.row()
+                        .w_fill()
+                        .px(14)
+                        .py(10)
+                        .gap(8)
+                        .items_center()
+                        .bg(tokens.chrome_bg)
+                        .children(|ui| match &phase {
+                            UpdateModalPhase::Idle => {
+                                ui.spacer();
+                                if ui
+                                    .button("关闭")
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::Close);
+                                }
+                                if ui
+                                    .button("检查更新")
+                                    .icon(IconName::Refresh)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::CheckNow);
+                                }
+                            }
+                            UpdateModalPhase::Checking => {
+                                ui.spacer();
+                                if ui
+                                    .button("关闭")
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::Close);
+                                }
+                            }
+                            UpdateModalPhase::UpToDate => {
+                                ui.spacer();
+                                if ui
+                                    .button("检查更新")
+                                    .icon(IconName::Refresh)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::CheckNow);
+                                }
+                                if ui
+                                    .button("关闭")
+                                    .icon(IconName::Close)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::Close);
+                                }
+                            }
+                            UpdateModalPhase::Available { html_url, .. } => {
+                                if !html_url.trim().is_empty()
+                                    && ui
+                                        .button("查看发布页")
+                                        .icon(IconName::ExternalLink)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                {
+                                    action =
+                                        Some(UpdateModalAction::OpenReleasePage(html_url.clone()));
+                                }
+                                ui.spacer();
+                                if ui
+                                    .button("关闭")
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::Close);
+                                }
+                                if ui
+                                    .button("下载并更新")
+                                    .icon(IconName::Download)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::Download);
+                                }
+                            }
+                            UpdateModalPhase::Downloading { .. } => {
+                                ui.spacer();
+                                if ui
+                                    .button("取消")
+                                    .icon(IconName::Close)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::CancelDownload);
+                                }
+                            }
+                            UpdateModalPhase::ReadyToInstall { .. } => {
+                                ui.spacer();
+                                if ui
+                                    .button("稍后")
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::Close);
+                                }
+                                if ui
+                                    .button("立即重启更新")
+                                    .icon(IconName::Refresh)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::InstallAndRestart);
+                                }
+                            }
+                            UpdateModalPhase::Error(_) => {
+                                ui.spacer();
+                                if ui
+                                    .button("关闭")
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::Close);
+                                }
+                                if ui
+                                    .button("重试")
+                                    .icon(IconName::Refresh)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    action = Some(UpdateModalAction::CheckNow);
+                                }
+                            }
+                            UpdateModalPhase::Verifying { .. } => {}
+                        });
+                }
+            })
+        })
+    });
+
+    if matches!(action, Some(UpdateModalAction::Close)) {
+        state.close();
+        return action;
+    }
+
+    if can_dismiss && clicked_outside && action.is_none() {
+        state.close();
+        return Some(UpdateModalAction::Close);
+    }
+
+    action
 }

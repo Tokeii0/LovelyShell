@@ -32,7 +32,12 @@ pub use osc::{
     OscInterceptor, OscSegment, parse_osc7_cwd, truncate_tail_utf8, unescape_osc633_e,
 };
 pub use search::{SearchMatch, SearchState};
-pub use session::{SessionOptions, TermWakeupCallback, TermWakeupEvent, TerminalSession};
+#[cfg(windows)]
+pub use session::AttachedConPtyHandles;
+pub use session::{
+    PTY_SIGNAL_RESIZE_WINDOW, PTY_SIGNAL_SHOWHIDE_WINDOW, SessionOptions, TermWakeupCallback,
+    TermWakeupEvent, TerminalSession, encode_pty_signal_resize, encode_pty_signal_showhide,
+};
 pub use shell_integration::{
     BASH_INIT_SCRIPT, LaunchSpec, PWSH_INIT_SCRIPT, ZSH_RC_SCRIPT, build_cmd_prompt_env,
     encode_prompt_prefix_hex, format_prompt_env_file, init_scripts_dir, prepare_launch,

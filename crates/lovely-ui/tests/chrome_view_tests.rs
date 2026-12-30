@@ -1,13 +1,14 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use cpui::{App, Key, Ui};
+use cpui::{App, Key, Rect, Ui};
 use cpui_test::{Harness, Role, Setup};
 use lovely_ai::{ChatMessage, InlineAiMode};
 use lovely_config::{AppConfig, HistoryEntry, ShellKind, SnippetEntry, SshHostEntry};
 use lovely_term::{GitStatusInfo, GutterCommandMark, GutterCommandStatus, PaneId};
 use lovely_ui::inline_overlays::{
-    render_ai_inline_overlay, render_gutter_menu, render_search_bar, render_toast,
+    render_ai_inline_overlay, render_ai_inline_overlay_in_rect, render_gutter_menu,
+    render_search_bar, render_toast,
 };
 use lovely_ui::model::{
     GutterMenuState, InlineAiOverlayState, LastCommandStatus, OverlayAction, ProfileSummary,
@@ -832,4 +833,112 @@ fn cpui_test_inline_overlays_search_ai_gutter_and_toast() {
 
     h.click_at((800.0, 500.0));
     assert!(!h.app.gutter.open);
+}
+
+struct AiViewportOverlayApp {
+    ai_inline: InlineAiOverlayState,
+    viewport_rect: Option<Rect>,
+    tokens: UiTokens,
+    actions: Vec<OverlayAction>,
+}
+
+impl App for AiViewportOverlayApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.set_theme(self.tokens.to_cpui_theme());
+        ui.column()
+            .fill()
+            .bg(self.tokens.surface_bg)
+            .children(|ui| {
+                ui.text("终端内容区");
+            });
+        self.actions.extend(render_ai_inline_overlay_in_rect(
+            ui,
+            &mut self.ai_inline,
+            &self.tokens,
+            self.viewport_rect,
+        ));
+    }
+}
+
+#[test]
+fn cpui_test_ai_inline_overlay_viewport_centering_and_two_row_layout() {
+    let vp = Rect::new(240.0, 34.0, 1000.0, 740.0);
+    let expected_vp_center_x = vp.x + vp.w * 0.5; // 740.0 (window center is 620.0)
+
+    for tokens in [dark_tokens(), light_tokens()] {
+        let mut ai_inline = InlineAiOverlayState::default();
+        ai_inline.open(InlineAiMode::Generate);
+        ai_inline.prompt = "查看最近 5 次提交".into();
+        ai_inline.response = "列出最近 5 条提交摘要：\n```bash\ngit log -n 5 --oneline\n```".into();
+
+        let app = AiViewportOverlayApp {
+            ai_inline,
+            viewport_rect: Some(vp),
+            tokens,
+            actions: Vec::new(),
+        };
+        let mut h = Harness::with(
+            Setup::new()
+                .size(1240, 800)
+                .theme(tokens.to_cpui_theme())
+                .motion(false),
+            app,
+        );
+        h.frame();
+        assert!(!h.snapshot().pixels.is_empty());
+
+        // Row 1 (生成 / 解释 / Esc / 关闭) sits above Row 2 (AI 命令输入 / 发送).
+        let gen_label = h.get(Role::Label, "生成");
+        let close_btn = h.get(Role::Button, "关闭");
+        let prompt_input = h.get(Role::TextInput, "AI 命令输入");
+        let send_btn = h.get(Role::Button, "发送");
+        assert!(
+            prompt_input.rect().y > gen_label.rect().y + 16.0,
+            "prompt input must sit cleanly on row 2 below mode header ({:?} vs {:?})",
+            prompt_input.rect(),
+            gen_label.rect()
+        );
+
+        // Card horizontal span (from left mode chip to right close button) is centered inside `vp`.
+        let card_left = gen_label.rect().x;
+        let card_right = close_btn.rect().x + close_btn.rect().w;
+        let approx_card_center_x = (card_left + card_right) * 0.5;
+        assert!(
+            (approx_card_center_x - expected_vp_center_x).abs() < 24.0,
+            "AI card center x={approx_card_center_x:.1} must align with viewport center {expected_vp_center_x:.1} (not window center 620.0)"
+        );
+        assert!(
+            send_btn.rect().x + send_btn.rect().w <= vp.x + vp.w - 12.0,
+            "AI card must stay comfortably inside viewport bounds"
+        );
+
+        // Switch mode to 解释 via pill click.
+        let explain_chip = h.get(Role::Label, "解释");
+        h.click_at(explain_chip.center());
+        assert_eq!(h.app.ai_inline.mode, InlineAiMode::Explain);
+        assert!(
+            h.app
+                .actions
+                .contains(&OverlayAction::AiInlineModeChanged(InlineAiMode::Explain))
+        );
+
+        // Streaming state swaps 发送 -> 停止 and emits AiInlineCancel on click.
+        h.app.ai_inline.streaming = true;
+        h.frame();
+        h.click(Role::Button, "停止");
+        assert!(h.app.actions.contains(&OverlayAction::AiInlineCancel));
+
+        // Completed state exposes 取消 / 复制 / 插入 / 执行 cleanly.
+        h.app.ai_inline.streaming = false;
+        h.frame();
+        assert!(h.find(Role::Button, "取消").is_some());
+        assert!(h.find(Role::Button, "复制").is_some());
+        assert!(h.find(Role::Button, "执行").is_some());
+        h.click(Role::Button, "插入");
+        assert!(h.app.actions.iter().any(|a| matches!(
+            a,
+            OverlayAction::AiInlineInsert(c) if c == "git log -n 5 --oneline"
+        )));
+        assert!(!h.app.ai_inline.open);
+    }
 }

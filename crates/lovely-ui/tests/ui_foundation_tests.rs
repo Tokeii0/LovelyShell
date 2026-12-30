@@ -238,6 +238,38 @@ fn cpui_test_settings_modal_all_tabs_and_footer_actions() {
     // Verify all 7 built-in themes exist.
     assert_eq!(builtin_themes().len(), 7);
 
+    // Exercise icon-equipped Shell profile actions (设为默认 / 编辑 / 收起).
+    h.app.state.active_tab = SettingsTab::Shell;
+    h.frame();
+    h.click(Role::Button, "设为默认");
+    assert_eq!(h.app.state.draft.default_profile_id.as_deref(), Some("cmd"));
+    let first_edit = h
+        .all(Role::Button)
+        .into_iter()
+        .find(|el| el.node.label() == Some("编辑"))
+        .expect("编辑 button")
+        .center();
+    h.click_at(first_edit);
+    assert!(h.app.state.selected_profile_id.is_some());
+    h.click(Role::Button, "收起");
+    assert!(h.app.state.selected_profile_id.is_none());
+
+    // Exercise icon-equipped Keybindings actions (编辑快捷键 / 取消 / 重置默认).
+    h.app.state.active_tab = SettingsTab::Keybindings;
+    h.frame();
+    let first_kb_edit = h
+        .all(Role::Button)
+        .into_iter()
+        .find(|el| el.node.label() == Some("编辑快捷键"))
+        .expect("编辑快捷键 button")
+        .center();
+    h.click_at(first_kb_edit);
+    assert!(h.app.state.editing_action.is_some());
+    assert!(h.find(Role::Button, "保存").is_some());
+    h.click(Role::Button, "取消");
+    assert!(h.app.state.editing_action.is_none());
+    h.click(Role::Button, "重置默认");
+
     // Footer actions: 打开 TOML, 重载, 关闭.
     h.app.state.active_tab = SettingsTab::Appearance;
     h.frame();

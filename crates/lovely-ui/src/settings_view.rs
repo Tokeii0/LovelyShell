@@ -539,7 +539,13 @@ pub fn render_settings_modal_with_context(
                         action = Some(SettingsAction::ReloadConfig);
                     }
                     ui.spacer();
-                    if ui.button("关闭").primary().small().clicked() {
+                    if ui
+                        .button("关闭")
+                        .icon(IconName::Close)
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
                         state.close();
                         action = Some(SettingsAction::Close);
                     }
@@ -895,6 +901,7 @@ fn render_font_slot_row(
         };
         let clicked = setting_row(ui, slot.label(), tokens, |ui| {
             ui.button(&display_name)
+                .icon(IconName::Font)
                 .icon_end(chevron)
                 .outline()
                 .small()
@@ -928,7 +935,15 @@ fn render_font_slot_row(
                             .clearable()
                             .aria_label("搜索系统字体");
 
-                        if pill_button(ui, "仅等宽", None, state.mono_only, tokens).clicked() {
+                        if pill_button(
+                            ui,
+                            "仅等宽",
+                            Some(IconName::Filter),
+                            state.mono_only,
+                            tokens,
+                        )
+                        .clicked()
+                        {
                             state.mono_only = !state.mono_only;
                         }
 
@@ -1159,9 +1174,9 @@ fn render_terminal_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTo
             ("无", "", None),
             ("文件夹", "\u{F07C}", Some(IconName::Folder)),
             ("✦", "✦", None),
-            ("⚡", "⚡", None),
+            ("◆", "◆", None),
             ("λ", "λ", None),
-            ("♥", "♥", None),
+            ("◈", "◈", None),
             ("★", "★", None),
         ];
 
@@ -1505,11 +1520,22 @@ fn render_shell_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiToken
                                         .text_size(11)
                                         .text_color(tokens.accent);
                                 });
-                        } else if ui.button("设为默认").ghost().small().clicked() {
+                        } else if ui
+                            .button("设为默认")
+                            .icon(IconName::Check)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
                             new_default_id = Some(profile.id.clone());
                         }
                         if ui
                             .button(if is_selected { "收起" } else { "编辑" })
+                            .icon(if is_selected {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::Edit
+                            })
                             .outline()
                             .small()
                             .clicked()
@@ -1598,7 +1624,13 @@ fn render_keybindings_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &U
                 .placeholder("搜索快捷键")
                 .w_fill()
                 .small();
-            if ui.button("重置默认").outline().small().clicked() {
+            if ui
+                .button("重置默认")
+                .icon(IconName::Refresh)
+                .outline()
+                .small()
+                .clicked()
+            {
                 state.draft.keybindings.clear();
                 state.editing_action = None;
                 state.keybinding_error = None;
@@ -1648,7 +1680,12 @@ fn render_keybindings_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &U
                         if let Some(ref err) = state.keybinding_error {
                             ui.text(err).text_size(11).text_color(tokens.error);
                         }
-                        let save_clicked = ui.button("保存").primary().small().clicked();
+                        let save_clicked = ui
+                            .button("保存")
+                            .icon(IconName::Check)
+                            .primary()
+                            .small()
+                            .clicked();
                         if save_clicked || input.submitted() {
                             let raw = state.editing_keys_buf.trim().to_string();
                             if raw.is_empty() {
@@ -1670,7 +1707,13 @@ fn render_keybindings_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &U
                                 state.keybinding_error = Some("格式无效".into());
                             }
                         }
-                        if ui.button("取消").ghost().small().clicked() {
+                        if ui
+                            .button("取消")
+                            .icon(IconName::Close)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
                             state.editing_action = None;
                             state.keybinding_error = None;
                         }

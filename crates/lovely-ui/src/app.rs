@@ -41,7 +41,7 @@ use crate::command_palette::{
     CommandPaletteState, PaletteCategory, PaletteItem, PaletteSelection, render_command_palette,
 };
 use crate::inline_overlays::{
-    render_ai_inline_overlay, render_gutter_menu, render_search_bar, render_toast,
+    render_ai_inline_overlay_in_rect, render_gutter_menu, render_search_bar, render_toast,
 };
 use crate::model::{
     GutterMenuState, InlineAiOverlayState, LastCommandStatus, OverlayAction, ProfileSummary,
@@ -1520,7 +1520,11 @@ impl LovelyApp {
                 title,
             } => {
                 let profile = self.resolve_profile(Some(profile_id));
-                let live_pid = self.create_pane_session(&profile, cwd.clone(), title.clone());
+                let cleaned_title = title
+                    .as_deref()
+                    .map(|raw| clean_shell_osc_title(raw, &profile.name))
+                    .filter(|t| !t.trim().is_empty() && t != &profile.name);
+                let live_pid = self.create_pane_session(&profile, cwd.clone(), cleaned_title);
                 pane_map.insert(*pane_id, live_pid);
                 SplitNode::leaf(live_pid)
             }
@@ -2044,8 +2048,8 @@ impl LovelyApp {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&pane.profile_name)
-                    .to_string()
+                    .map(|ov| clean_shell_osc_title(ov, &pane.profile_name))
+                    .unwrap_or_else(|| pane.profile_name.clone())
             })
             .unwrap_or_else(|| "终端".into());
         if let Some(title) = self
@@ -3800,10 +3804,11 @@ impl App for LovelyApp {
         // Use opaque/crisp `self.tokens` for elevated modals and cards so overlays remain crystal clear.
         let mut overlay_actions = Vec::new();
         overlay_actions.extend(render_search_bar(ui, &mut self.search_state, &self.tokens));
-        overlay_actions.extend(render_ai_inline_overlay(
+        overlay_actions.extend(render_ai_inline_overlay_in_rect(
             ui,
             &mut self.ai_inline_state,
             &self.tokens,
+            (self.last_viewport_rect.w > 0.0).then_some(self.last_viewport_rect),
         ));
         overlay_actions.extend(render_gutter_menu(ui, &self.gutter_menu_state, &self.tokens));
         if let Some(ref toast) = self.toast {
@@ -3939,12 +3944,20 @@ impl App for LovelyApp {
 // ---------------------------------------------------------------------------
 
 /// Normalize raw Windows executable path OSC 0/2 shell titles (such as
-/// `C:\Program Files\WindowsApps\...\pwsh.exe` or `Administrator: C:\...\cmd.exe`) into clean
+/// `C:\Program Files\WindowsApps\...\pwsh.exe`, `C:\Windows\system32\cmd.exe`,
+/// `Select C:\...\cmd.exe`, or `Administrator: C:\...\pwsh.exe`) into clean
 /// profile labels while preserving meaningful custom titles like `nvim app.rs` or `cargo test`.
 pub fn clean_shell_osc_title(raw: &str, profile_name: &str) -> String {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
     if trimmed.is_empty() {
         return profile_name.to_string();
+    }
+
+    // Strip ConHost/ConPTY selection prefixes ("Select " / "选择 ") if present.
+    if let Some(after) = strip_prefix_ignore_ascii_case(trimmed, "select ")
+        .or_else(|| trimmed.strip_prefix("选择 "))
+    {
+        trimmed = after.trim();
     }
 
     let (is_admin, rest) = if let Some(after) = strip_prefix_ignore_ascii_case(trimmed, "administrator:")
@@ -4009,23 +4022,31 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 fn is_raw_shell_exe_title(s: &str) -> bool {
     let trimmed = s.trim().trim_matches('"');
     let lower = trimmed.to_ascii_lowercase();
-    if !lower.ends_with(".exe") {
-        return false;
+    if lower.ends_with(".exe") {
+        if lower.contains('\\') || lower.contains('/') || lower.contains(':') {
+            return true;
+        }
+        return matches!(
+            lower.as_str(),
+            "pwsh.exe"
+                | "powershell.exe"
+                | "cmd.exe"
+                | "bash.exe"
+                | "wsl.exe"
+                | "nu.exe"
+                | "sh.exe"
+                | "zsh.exe"
+        );
     }
-    if lower.contains('\\') || lower.contains('/') || lower.contains(':') {
-        return true;
-    }
-    matches!(
-        lower.as_str(),
-        "pwsh.exe"
-            | "powershell.exe"
-            | "cmd.exe"
-            | "bash.exe"
-            | "wsl.exe"
-            | "nu.exe"
-            | "sh.exe"
-            | "zsh.exe"
-    )
+
+    // Also catch Windows drive-rooted executable invocations with CLI arguments
+    // (e.g. `C:\Program Files\PowerShell\7\pwsh.exe -NoLogo`).
+    let starts_with_win_path = (lower.len() >= 3
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+        && matches!(lower.as_bytes()[2], b'\\' | b'/'))
+        || lower.starts_with(r"\\?\");
+    starts_with_win_path && (lower.contains(".exe ") || lower.contains(".exe\""))
 }
 
 fn font_key_for(config: &AppConfig) -> (String, String, String) {

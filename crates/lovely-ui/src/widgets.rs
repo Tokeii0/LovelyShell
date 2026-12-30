@@ -237,7 +237,12 @@ pub fn empty_state(
                 .text_size(12.5)
                 .text_color(tokens.fg_muted);
             if let Some(btn_label) = action_label
-                && ui.button(btn_label).outline().small().clicked()
+                && ui
+                    .button(btn_label)
+                    .icon(IconName::Plus)
+                    .outline()
+                    .small()
+                    .clicked()
             {
                 clicked = true;
             }

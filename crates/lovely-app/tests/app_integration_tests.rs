@@ -364,6 +364,24 @@ fn sidebar_sysmon_clean_osc_titles_and_live_ai_autocomplete_test() {
         "命令提示符"
     );
     assert_eq!(
+        clean_shell_osc_title(r"Select C:\Windows\system32\cmd.exe", "命令提示符"),
+        "命令提示符"
+    );
+    assert_eq!(
+        clean_shell_osc_title(
+            r"选择 Administrator: C:\Program Files\WindowsApps\Microsoft.PowerShell_7.5.0.0_x64__8wekyb3d8bbwe\pwsh.exe",
+            "PowerShell 7"
+        ),
+        "管理员 · PowerShell 7"
+    );
+    assert_eq!(
+        clean_shell_osc_title(
+            r"C:\Program Files\PowerShell\7\pwsh.exe -NoLogo",
+            "PowerShell 7"
+        ),
+        "PowerShell 7"
+    );
+    assert_eq!(
         clean_shell_osc_title(r"C:\Windows\system32\cmd.exe - cargo test", "命令提示符"),
         "cargo test"
     );
@@ -930,4 +948,9 @@ fn export_visual_screenshots_when_requested() {
         out.join("20_backdrop_acrylic_light.png"),
     )
     .expect("save 20");
+
+    // 21: Light `薄雾晨霜` redesigned viewport-centered `Ctrl+K` AI popup with sidebar open & unified button icons
+    h_acrylic.app.open_ai_inline(InlineAiMode::Generate);
+    h_acrylic.frame();
+    save_snapshot_png(h_acrylic.snapshot(), out.join("21_ai_inline_light.png")).expect("save 21");
 }

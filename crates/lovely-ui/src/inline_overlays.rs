@@ -10,7 +10,9 @@ use crate::model::{
     ToastState, ToastTone,
 };
 use crate::theme_bridge::UiTokens;
-use crate::widgets::{hairline_divider, icon_button, pill_button, rect_contains, status_dot};
+use crate::widgets::{
+    hairline_divider, icon_button, keycap_badge, pill_button, rect_contains, status_dot,
+};
 
 // ---------------------------------------------------------------------------
 // 1. Live Regex Search Pill (Ctrl+Shift+F)
@@ -82,14 +84,30 @@ pub fn render_search_bar(
                         }
                     }
 
-                    // Regex toggle `.*`
-                    if compact_toggle_chip(ui, ".*", "正则表达式", state.regex_enabled, tokens) {
+                    // Regex toggle
+                    if icon_button(
+                        ui,
+                        IconName::Regex,
+                        "正则表达式",
+                        state.regex_enabled,
+                        tokens,
+                    )
+                    .clicked()
+                    {
                         state.regex_enabled = !state.regex_enabled;
                         emit_query_changed = true;
                     }
 
-                    // Case-sensitive toggle `Aa`
-                    if compact_toggle_chip(ui, "Aa", "区分大小写", state.case_sensitive, tokens) {
+                    // Case-sensitive toggle
+                    if icon_button(
+                        ui,
+                        IconName::Font,
+                        "区分大小写",
+                        state.case_sensitive,
+                        tokens,
+                    )
+                    .clicked()
+                    {
                         state.case_sensitive = !state.case_sensitive;
                         emit_query_changed = true;
                     }
@@ -128,33 +146,26 @@ pub fn render_search_bar(
     actions
 }
 
-fn compact_toggle_chip(
-    ui: &mut Ui<'_>,
-    label: &str,
-    aria: &str,
-    active: bool,
-    tokens: &UiTokens,
-) -> bool {
-    let mut btn = ui
-        .button(label)
-        .small()
-        .tab_stop(false)
-        .aria_label(aria)
-        .tooltip(aria);
-    btn = if active { btn.primary() } else { btn.ghost() };
-    let _ = tokens;
-    btn.clicked()
-}
-
 // ---------------------------------------------------------------------------
 // 2. Inline AI Command Capsule (Ctrl+K)
 // ---------------------------------------------------------------------------
 
-/// Render the top-center `Ctrl+K` inline AI command generation / explanation capsule.
+/// Render the `Ctrl+K` inline AI command generation / explanation card centered over the window.
 pub fn render_ai_inline_overlay(
     ui: &mut Ui<'_>,
     state: &mut InlineAiOverlayState,
     tokens: &UiTokens,
+) -> Vec<OverlayAction> {
+    render_ai_inline_overlay_in_rect(ui, state, tokens, None)
+}
+
+/// Render the `Ctrl+K` inline AI command generation / explanation card centered horizontally
+/// inside `viewport_rect` when `Some(vp)` (`vp.w > 100.0`), falling back to the full window.
+pub fn render_ai_inline_overlay_in_rect(
+    ui: &mut Ui<'_>,
+    state: &mut InlineAiOverlayState,
+    tokens: &UiTokens,
+    viewport_rect: Option<Rect>,
 ) -> Vec<OverlayAction> {
     let mut actions = Vec::new();
     if !state.open {
@@ -171,9 +182,15 @@ pub fn render_ai_inline_overlay(
     }
 
     let (win_w, _) = ui.window_size();
-    let card_w = (win_w - 48.0).clamp(360.0, 560.0);
-    let x = ((win_w - card_w) * 0.5).max(16.0);
-    let y = tokens.titlebar_height + 14.0;
+    let (area_x, area_y, area_w) = match viewport_rect {
+        Some(vp) if vp.w > 100.0 => (vp.x, vp.y, vp.w),
+        _ => (0.0, tokens.titlebar_height, win_w.max(1.0)),
+    };
+    let card_w = (area_w - 48.0)
+        .clamp(440.0, 620.0)
+        .min((win_w - 24.0).max(280.0));
+    let x = (area_x + (area_w - card_w) * 0.5).clamp(12.0, (win_w - card_w - 12.0).max(12.0));
+    let y = area_y + 20.0;
 
     let just_opened = state.just_opened;
     state.just_opened = false;
@@ -185,26 +202,26 @@ pub fn render_ai_inline_overlay(
         ui.overlay(Place::At(x, y))
             .w(card_w)
             .bg(tokens.elevated_bg)
-            .border(1, tokens.border_focus)
-            .rounded(tokens.radius_lg)
+            .border(1, tokens.border)
+            .rounded(12.0)
             .shadow_lg()
             .children(|ui| {
-                // Top bar: icon + Generate/Explain chips + prompt input + submit/stop + close
+                // Row 1: Segmented mode pills (`生成` / `解释`) on left + `Esc` badge & close on right
                 ui.row()
                     .w_fill()
-                    .px(10)
+                    .px(12)
                     .py(8)
                     .gap(6)
                     .items_center()
                     .children(|ui| {
-                        ui.icon(IconName::Sparkle)
-                            .size(15)
-                            .text_color(tokens.accent);
-
                         for mode in [InlineAiMode::Generate, InlineAiMode::Explain] {
                             let active = state.mode == mode;
+                            let icon = match mode {
+                                InlineAiMode::Generate => IconName::Sparkle,
+                                InlineAiMode::Explain => IconName::Lightbulb,
+                            };
                             let resp = ui.key(mode.label(), |ui| {
-                                pill_button(ui, mode.label(), None, active, tokens)
+                                pill_button(ui, mode.label(), Some(icon), active, tokens)
                             });
                             if resp.clicked() && !active {
                                 state.mode = mode;
@@ -212,6 +229,27 @@ pub fn render_ai_inline_overlay(
                             }
                         }
 
+                        ui.spacer();
+                        keycap_badge(ui, "Esc", tokens);
+
+                        if icon_button(ui, IconName::Close, "关闭", false, tokens).clicked() {
+                            if state.streaming {
+                                cancel_now = true;
+                            }
+                            close_now = true;
+                        }
+                    });
+
+                hairline_divider(ui, tokens);
+
+                // Row 2: Clean unobstructed prompt input + primary `发送` / danger `停止`
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
                         let placeholder = match state.mode {
                             InlineAiMode::Generate => "描述要执行的命令",
                             InlineAiMode::Explain => "输入要解释的命令",
@@ -232,7 +270,7 @@ pub fn render_ai_inline_overlay(
                             if ui
                                 .button("停止")
                                 .icon(IconName::Stop)
-                                .outline()
+                                .danger()
                                 .small()
                                 .clicked()
                             {
@@ -242,6 +280,7 @@ pub fn render_ai_inline_overlay(
                             let can_submit = !state.prompt.trim().is_empty();
                             let submit_clicked = ui
                                 .button("发送")
+                                .icon(IconName::Send)
                                 .primary()
                                 .small()
                                 .disabled(!can_submit)
@@ -253,13 +292,6 @@ pub fn render_ai_inline_overlay(
                                 });
                             }
                         }
-
-                        if icon_button(ui, IconName::Close, "关闭", false, tokens).clicked() {
-                            if state.streaming {
-                                cancel_now = true;
-                            }
-                            close_now = true;
-                        }
                     });
 
                 // Concise error strip if any
@@ -270,7 +302,7 @@ pub fn render_ai_inline_overlay(
                     ui.row()
                         .w_fill()
                         .px(12)
-                        .py(7)
+                        .py(8)
                         .gap(6)
                         .items_center()
                         .bg(tokens.error.alpha(0.12))
@@ -287,11 +319,11 @@ pub fn render_ai_inline_overlay(
 
                     ui.scroll()
                         .w_fill()
-                        .max_h(220)
+                        .max_h(240)
                         .scrollbar_gutter()
                         .px(12)
                         .py(10)
-                        .gap(6)
+                        .gap(8)
                         .children(|ui| {
                             if has_response {
                                 let segments = split_markdown_segments(&state.response);
@@ -300,14 +332,14 @@ pub fn render_ai_inline_overlay(
                                         MarkdownSegment::Text(text) => {
                                             ui.text(&text)
                                                 .text_size(12.5)
-                                                .text_color(tokens.fg_primary);
+                                                .text_color(tokens.fg_secondary);
                                         }
                                         MarkdownSegment::Code(block) => {
                                             ui.column()
                                                 .w_fill()
-                                                .p(8)
-                                                .rounded(tokens.radius_sm)
-                                                .bg(tokens.surface_bg)
+                                                .p(10)
+                                                .rounded(8.0)
+                                                .bg(tokens.panel_bg)
                                                 .border(1, tokens.border)
                                                 .children(|ui| {
                                                     ui.text(&block.code)
@@ -335,13 +367,19 @@ pub fn render_ai_inline_overlay(
                     let extracted = state.primary_command();
                     ui.row()
                         .w_fill()
-                        .px(10)
-                        .py(7)
+                        .px(12)
+                        .py(8)
                         .gap(6)
                         .items_center()
                         .justify_end()
                         .children(|ui| {
-                            if ui.button("取消").ghost().small().clicked() {
+                            if ui
+                                .button("取消")
+                                .icon(IconName::Close)
+                                .ghost()
+                                .small()
+                                .clicked()
+                            {
                                 if state.streaming {
                                     cancel_now = true;
                                 }

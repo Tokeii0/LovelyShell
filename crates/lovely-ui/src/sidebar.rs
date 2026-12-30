@@ -279,10 +279,18 @@ fn render_workspaces_section(
                     .autofocus()
                     .aria_label("新建工作区名称")
                     .response();
-                if ui.take_key(Key::Escape) {
+                let submit_clicked = ui
+                    .button("创建")
+                    .icon(IconName::Check)
+                    .primary()
+                    .small()
+                    .clicked();
+                let cancel_clicked =
+                    icon_button(ui, IconName::Close, "取消", false, tokens).clicked();
+                if ui.take_key(Key::Escape) || cancel_clicked {
                     state.creating_workspace = false;
                     state.workspace_name_buf.clear();
-                } else if input.submitted() || ui.button("创建").primary().small().clicked() {
+                } else if input.submitted() || submit_clicked {
                     let trimmed = state.workspace_name_buf.trim().to_string();
                     if !trimmed.is_empty() {
                         actions.push(SidebarAction::CreateWorkspace(trimmed));
@@ -339,7 +347,7 @@ fn render_workspaces_section(
         .gap(3)
         .children(|ui| {
             if view.tabs.is_empty() {
-                if empty_state(ui, IconName::Terminal, "暂无标签", Some("+ 新建标签"), tokens) {
+                if empty_state(ui, IconName::Terminal, "暂无标签", Some("新建标签"), tokens) {
                     actions.push(SidebarAction::NewTab(None));
                 }
                 return;
@@ -764,7 +772,7 @@ fn render_snippets_section(
         .gap(6)
         .children(|ui| {
             if view.snippets.is_empty() {
-                if empty_state(ui, IconName::Code, "暂无片段", Some("+ 新建"), tokens) {
+                if empty_state(ui, IconName::Code, "暂无片段", Some("新建"), tokens) {
                     state.snippet_draft = Some(SnippetDraft::default());
                 }
                 return;
@@ -911,11 +919,18 @@ fn render_snippet_editor(
                     .items_center()
                     .justify_end()
                     .children(|ui| {
-                        if ui.button("取消").ghost().small().clicked() {
+                        if ui
+                            .button("取消")
+                            .icon(IconName::Close)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
                             close_draft = true;
                         }
                         if ui
                             .button("保存")
+                            .icon(IconName::Check)
                             .primary()
                             .small()
                             .disabled(!can_save)
@@ -981,6 +996,7 @@ fn render_history_section(
                 .aria_label("搜索历史");
             if ui
                 .button("清空")
+                .icon(IconName::Trash)
                 .ghost()
                 .small()
                 .disabled(view.history.is_empty())
@@ -1175,7 +1191,7 @@ fn render_ssh_section(
         .gap(5)
         .children(|ui| {
             if view.ssh_hosts.is_empty() {
-                if empty_state(ui, IconName::Server, "暂无主机", Some("+ 新建"), tokens) {
+                if empty_state(ui, IconName::Server, "暂无主机", Some("新建"), tokens) {
                     state.ssh_draft = Some(SshHostDraft::default());
                 }
                 return;
@@ -1238,7 +1254,7 @@ fn render_ssh_section(
                                     }
 
                                     ui.row().gap(2).items_center().children(|ui| {
-                                        if icon_button(ui, IconName::Play, "连接", false, tokens)
+                                        if icon_button(ui, IconName::Plug, "连接", false, tokens)
                                             .clicked()
                                         {
                                             actions.push(SidebarAction::SshConnect(host.clone()));
@@ -1356,11 +1372,18 @@ fn render_ssh_editor(
                     .items_center()
                     .justify_end()
                     .children(|ui| {
-                        if ui.button("取消").ghost().small().clicked() {
+                        if ui
+                            .button("取消")
+                            .icon(IconName::Close)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
                             close_draft = true;
                         }
                         if ui
                             .button("保存")
+                            .icon(IconName::Check)
                             .primary()
                             .small()
                             .disabled(!can_save)
@@ -1482,6 +1505,7 @@ fn render_ai_section(
 
             if ui
                 .button("清空")
+                .icon(IconName::Trash)
                 .ghost()
                 .small()
                 .disabled(view.ai_messages.is_empty())
@@ -1615,7 +1639,13 @@ fn render_ai_section(
                 .response();
 
             if view.ai_streaming {
-                if ui.button("停止").icon(IconName::Stop).outline().small().clicked() {
+                if ui
+                    .button("停止")
+                    .icon(IconName::Stop)
+                    .danger()
+                    .small()
+                    .clicked()
+                {
                     actions.push(SidebarAction::AiCancel);
                 }
             } else {
@@ -1664,14 +1694,14 @@ fn render_ai_code_block(
                         .mono()
                         .text_size(10.5)
                         .text_color(tokens.fg_muted);
-                    ui.row().gap(3).items_center().children(|ui| {
-                        if ui.button("复制").ghost().small().clicked() {
+                    ui.row().gap(2).items_center().children(|ui| {
+                        if icon_button(ui, IconName::Copy, "复制", false, tokens).clicked() {
                             actions.push(SidebarAction::AiCodeCopy(code.to_string()));
                         }
-                        if ui.button("插入").ghost().small().clicked() {
+                        if icon_button(ui, IconName::ReturnKey, "插入", false, tokens).clicked() {
                             actions.push(SidebarAction::AiCodeInsert(code.to_string()));
                         }
-                        if ui.button("执行").primary().small().clicked() {
+                        if icon_button(ui, IconName::Play, "执行", true, tokens).clicked() {
                             actions.push(SidebarAction::AiCodeRun(code.to_string()));
                         }
                     });

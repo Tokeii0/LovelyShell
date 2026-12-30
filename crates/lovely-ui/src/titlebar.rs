@@ -222,7 +222,7 @@ pub fn render_titlebar(
                                 .border(1, tokens.warning.alpha(0.45))
                                 .hover(|s| s.bg(tokens.warning.alpha(0.24)))
                                 .children_with_response(|ui| {
-                                    ui.icon(IconName::Wifi)
+                                    ui.icon(IconName::Zap)
                                         .size(12)
                                         .text_color(tokens.warning);
                                     ui.text("广播中")
@@ -247,7 +247,7 @@ pub fn render_titlebar(
                                 .bg(tokens.accent_soft)
                                 .border(1, tokens.border_focus)
                                 .children_with_response(|ui| {
-                                    ui.icon(IconName::Shrink)
+                                    ui.icon(IconName::Expand)
                                         .size(12)
                                         .text_color(tokens.accent);
                                     ui.text("缩放中")
@@ -439,7 +439,7 @@ fn render_workspace_dropdown(
 
     let (_, card_resp) = ui
         .overlay(place)
-        .w(216)
+        .w(248)
         .bg(tokens.elevated_bg)
         .border(1, tokens.border)
         .rounded(tokens.radius_md)
@@ -515,8 +515,18 @@ fn render_workspace_dropdown(
                             ui.focus(&input);
                             state.just_opened_ws_input = false;
                         }
-                        let submit_clicked = ui.button("创建").primary().small().clicked();
-                        if input.submitted() || submit_clicked {
+                        let submit_clicked = ui
+                            .button("创建")
+                            .icon(IconName::Check)
+                            .primary()
+                            .small()
+                            .clicked();
+                        let cancel_clicked =
+                            icon_button(ui, IconName::Close, "取消", false, tokens).clicked();
+                        if cancel_clicked {
+                            state.creating_workspace = false;
+                            state.new_workspace_name.clear();
+                        } else if input.submitted() || submit_clicked {
                             let name = state.new_workspace_name.trim().to_string();
                             if !name.is_empty() {
                                 actions.push(TitlebarAction::CreateWorkspace(name));

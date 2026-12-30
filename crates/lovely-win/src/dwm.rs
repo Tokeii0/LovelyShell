@@ -1,8 +1,13 @@
 //! Windows 11 DWM appearance: dark title bar attribute, rounded corners,
 //! Mica / MicaAlt / Acrylic backdrop material, and optional window opacity.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use lovely_config::BackdropMode;
+
+static LAST_BACKDROP_BY_HWND: OnceLock<Mutex<HashMap<isize, BackdropMode>>> = OnceLock::new();
 
 /// Minimum supported window opacity (matches `lovely-config`).
 pub const MIN_WINDOW_OPACITY: f32 = 0.70;
@@ -35,6 +40,22 @@ pub const fn dwm_backdrop_value(backdrop: BackdropMode) -> u32 {
         BackdropMode::Acrylic => 3,
         BackdropMode::MicaAlt => 4,
     }
+}
+
+/// Compute the sequence of `DWMWA_SYSTEMBACKDROP_TYPE` values required to transition reliably
+/// on Windows 11.
+///
+/// When switching to a different non-`None` material (e.g. `Mica` -> `MicaAlt` -> `Acrylic`),
+/// Win11 DWM can ignore direct attribute overwrites unless `DWMSBT_DISABLE` (`1`) is set first.
+pub fn backdrop_transition_values(prev: Option<BackdropMode>, next: BackdropMode) -> Vec<u32> {
+    let target = dwm_backdrop_value(next);
+    if next == BackdropMode::None {
+        return vec![target];
+    }
+    if prev == Some(next) {
+        return vec![target];
+    }
+    vec![dwm_backdrop_value(BackdropMode::None), target]
 }
 
 /// Clamp window opacity into `0.70..=1.0` and convert to Win32 `LWA_ALPHA` byte (`179..=255`).
@@ -81,14 +102,17 @@ pub fn apply_window_appearance(
 }
 
 #[cfg(windows)]
-fn apply_windows(hwnd: isize, dark_mode: bool, backdrop: BackdropMode, opacity: f32) {
+fn apply_windows(hwnd_raw: isize, dark_mode: bool, backdrop: BackdropMode, opacity: f32) {
     use std::ffi::c_void;
     use std::mem::size_of;
 
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND, DwmSetWindowAttribute,
+        DWMWCP_ROUND, DwmFlush, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongW, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -96,7 +120,7 @@ fn apply_windows(hwnd: isize, dark_mode: bool, backdrop: BackdropMode, opacity: 
         WS_EX_LAYERED,
     };
 
-    let hwnd = hwnd as HWND;
+    let hwnd = hwnd_raw as HWND;
 
     // 1. Immersive dark mode (DWMWA_USE_IMMERSIVE_DARK_MODE = 20)
     let dark_val: i32 = i32::from(dark_mode);
@@ -129,18 +153,29 @@ fn apply_windows(hwnd: isize, dark_mode: bool, backdrop: BackdropMode, opacity: 
     }
 
     // 3. Win11 system backdrop material (DWMWA_SYSTEMBACKDROP_TYPE = 38)
-    let backdrop_val: u32 = dwm_backdrop_value(backdrop);
-    // SAFETY: `hwnd` is non-null; `backdrop_val` matches DWORD attribute size.
-    let hr = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE as u32,
-            (&raw const backdrop_val).cast::<c_void>(),
-            size_of::<u32>() as u32,
-        )
-    };
-    if hr < 0 {
-        tracing::debug!(hr, ?backdrop, "DWMWA_SYSTEMBACKDROP_TYPE unsupported");
+    //    Reset via `DWMSBT_DISABLE` before applying a new non-`None` backdrop so consecutive
+    //    switches (`Mica` -> `MicaAlt` -> `Acrylic` -> `None` -> `Mica`) always re-compose cleanly.
+    let cache = LAST_BACKDROP_BY_HWND.get_or_init(|| Mutex::new(HashMap::new()));
+    let prev_backdrop = cache
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&hwnd_raw).copied());
+    for backdrop_val in backdrop_transition_values(prev_backdrop, backdrop) {
+        // SAFETY: `hwnd` is non-null; `backdrop_val` matches DWORD attribute size.
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&raw const backdrop_val).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            )
+        };
+        if hr < 0 {
+            tracing::debug!(hr, ?backdrop, backdrop_val, "DWMWA_SYSTEMBACKDROP_TYPE unsupported");
+        }
+    }
+    if let Ok(mut map) = cache.lock() {
+        map.insert(hwnd_raw, backdrop);
     }
 
     // 4. Overall window opacity via WS_EX_LAYERED + LWA_ALPHA only when < 0.999
@@ -159,19 +194,32 @@ fn apply_windows(hwnd: isize, dark_mode: bool, backdrop: BackdropMode, opacity: 
         }
     } else if ex_style & WS_EX_LAYERED != 0 {
         // Cleanly clear WS_EX_LAYERED so DWM Mica/Acrylic stays crisp.
-        // SAFETY: clearing WS_EX_LAYERED and refreshing frame on a valid window handle.
+        // SAFETY: clearing WS_EX_LAYERED on a valid window handle.
         unsafe {
             SetWindowLongW(hwnd, GWL_EXSTYLE, (ex_style & !WS_EX_LAYERED) as i32);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
         }
+    }
+
+    // 5. Force non-client frame recalculation and DWM composition flush so Win11 immediately
+    //    applies every consecutive backdrop/dark-mode transition without needing window resize.
+    // SAFETY: `hwnd` is a valid non-null top-level window handle; flags avoid synchronous WndProc re-entry.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+        let _ = DwmFlush();
     }
 }
 
@@ -185,6 +233,28 @@ mod tests {
         assert_eq!(dwm_backdrop_value(BackdropMode::Mica), 2);
         assert_eq!(dwm_backdrop_value(BackdropMode::Acrylic), 3);
         assert_eq!(dwm_backdrop_value(BackdropMode::MicaAlt), 4);
+
+        // Consecutive transitions across active backdrops reset via DWMSBT_DISABLE (1) first.
+        assert_eq!(
+            backdrop_transition_values(None, BackdropMode::Mica),
+            vec![1, 2]
+        );
+        assert_eq!(
+            backdrop_transition_values(Some(BackdropMode::Mica), BackdropMode::MicaAlt),
+            vec![1, 4]
+        );
+        assert_eq!(
+            backdrop_transition_values(Some(BackdropMode::MicaAlt), BackdropMode::Acrylic),
+            vec![1, 3]
+        );
+        assert_eq!(
+            backdrop_transition_values(Some(BackdropMode::Acrylic), BackdropMode::None),
+            vec![1]
+        );
+        assert_eq!(
+            backdrop_transition_values(Some(BackdropMode::Mica), BackdropMode::Mica),
+            vec![2]
+        );
     }
 
     #[test]

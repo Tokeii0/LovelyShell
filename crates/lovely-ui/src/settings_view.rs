@@ -6,8 +6,8 @@ use cpui::{Bitmap, FileDialog, IconName, Key, Rect, Sizing, Ui};
 use lovely_ai::{ConnectionTestResult, resolve_chat_endpoint};
 use lovely_config::{
     AiConfig, AiProvider, AppConfig, BackdropMode, ColorRgba, CursorStyle, KeyAction, KeyChord,
-    KeybindingEntry, LogHighlightRule, PromptStyle, ThemePalette, WallpaperFit, WallpaperScope,
-    builtin_themes,
+    KeybindingEntry, LogHighlightRule, PromptConfig, PromptStyle, ThemePalette, WallpaperFit,
+    WallpaperScope, builtin_themes,
 };
 use uuid::Uuid;
 
@@ -1155,6 +1155,64 @@ fn render_terminal_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTo
     }
 
     if state.draft.terminal.prompt.style != PromptStyle::Off {
+        const PROMPT_PREFIX_PRESETS: &[(&str, &str, Option<IconName>)] = &[
+            ("无", "", None),
+            ("文件夹", "\u{F07C}", Some(IconName::Folder)),
+            ("✦", "✦", None),
+            ("⚡", "⚡", None),
+            ("λ", "λ", None),
+            ("♥", "♥", None),
+            ("★", "★", None),
+        ];
+
+        ui.column().w_fill().gap(4).children(|ui| {
+            let is_vector_folder = matches!(
+                state.draft.terminal.prompt.prefix.as_str(),
+                "\u{F07C}" | "\u{F07B}"
+            );
+            let mut input_buf = if is_vector_folder {
+                String::new()
+            } else {
+                state.draft.terminal.prompt.prefix.clone()
+            };
+            let placeholder = if is_vector_folder {
+                "文件夹图标"
+            } else {
+                "自定义"
+            };
+            let prefix_resp = setting_row(ui, "路径前缀", tokens, |ui| {
+                ui.text_input(&mut input_buf)
+                    .w(136)
+                    .small()
+                    .placeholder(placeholder)
+                    .max_length(PromptConfig::MAX_PREFIX_CHARS)
+                    .aria_label("路径前缀")
+                    .response()
+            });
+            if prefix_resp.changed() || (prefix_resp.submitted() && !is_vector_folder) {
+                let sanitized = PromptConfig::sanitize_prefix(&input_buf);
+                if sanitized != state.draft.terminal.prompt.prefix || prefix_resp.submitted() {
+                    state.draft.terminal.prompt.prefix = sanitized;
+                    changed = true;
+                }
+            }
+
+            ui.row().w_fill().justify_end().pb(2).children(|ui| {
+                ui.flow().gap(6).children(|ui| {
+                    for (idx, &(label, value, icon)) in PROMPT_PREFIX_PRESETS.iter().enumerate() {
+                        let active = state.draft.terminal.prompt.prefix == value;
+                        let resp = ui.key(("prompt-prefix", idx, label), |ui| {
+                            pill_button(ui, label, icon, active, tokens)
+                        });
+                        if resp.clicked() && !active {
+                            state.draft.terminal.prompt.prefix = value.to_string();
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        });
+
         if toggle_row(
             ui,
             "显示 Git 分支",

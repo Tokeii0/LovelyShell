@@ -945,3 +945,116 @@ fn cpui_test_native_vector_powerline_and_git_branch_glyphs_across_dpi_scales() {
         }
     }
 }
+
+#[test]
+fn cpui_test_native_vector_folder_and_clock_prompt_glyphs_across_dpi_scales() {
+    let cfg = AppConfig::default();
+    let palette = cfg.theme();
+    let tokens = UiTokens::from_palette(&palette);
+    let bg_rgb = (
+        palette.terminal_bg.r,
+        palette.terminal_bg.g,
+        palette.terminal_bg.b,
+    );
+
+    // Row 0 layout (col indices):
+    //   0:      '\u{E0B6}' (fg=slate-blue 49,72,115, bg=default)
+    //   1:      ' '        (bg=slate-blue)
+    //   2:      '\u{F07C}' (open folder, fg=off-white 241,245,255, bg=slate-blue)
+    //   3..=5:  " ~ "      (bg=slate-blue)
+    //   6:      '\u{E0B0}' (fg=slate-blue, bg=amber 138,96,36)
+    //   7:      ' '        (bg=amber)
+    //   8:      '\u{F017}' (clock, fg=warm-white 255,247,230, bg=amber)
+    //   9..=14: " 1.2s "   (bg=amber)
+    //   15:     '\u{E0B4}' (fg=amber, bg=default)
+    //   16..=18:" ❯ "      (fg=mint-green, bg=default)
+    // Row 1 col 0: '\u{F07B}' (closed folder, fg=off-white, bg=default)
+    let prompt_bytes = concat!(
+        "\x1b[38;2;49;72;115m\u{E0B6}",
+        "\x1b[1;38;2;241;245;255;48;2;49;72;115m \u{F07C} ~ ",
+        "\x1b[0;38;2;49;72;115;48;2;138;96;36m\u{E0B0}",
+        "\x1b[1;38;2;255;247;230;48;2;138;96;36m \u{F017} 1.2s ",
+        "\x1b[0;38;2;138;96;36m\u{E0B4}",
+        "\x1b[1;38;2;93;211;158m \u{276F} \x1b[0m\r\n",
+        "\x1b[38;2;241;245;255m\u{F07B}\x1b[0m\r\n"
+    )
+    .as_bytes();
+
+    for &scale in &[1.0_f32, 1.5_f32] {
+        let pane_id = PaneId::new();
+        let session = TerminalSession::new_headless(60, 8);
+        session.feed_bytes(prompt_bytes);
+
+        let app = SinglePaneApp {
+            meta: make_meta(pane_id, 302, true),
+            session,
+            state: TerminalViewState::new(),
+            tokens,
+            palette: palette.clone(),
+            paint_job: None,
+            actions: Vec::new(),
+            input_blocked: false,
+            wallpaper: None,
+            pending_font_swap: None,
+            last_font_swap_ok: None,
+        };
+
+        let setup = Setup::new()
+            .size(600, 200)
+            .scale(scale)
+            .theme(tokens.to_cpui_theme())
+            .fonts(build_font_set())
+            .motion(false);
+        let mut h = Harness::with(setup, app);
+        h.frame();
+        h.frame();
+
+        let snap = h.snapshot();
+        let stride = snap.width as usize;
+        let pixels = &snap.pixels;
+
+        let is_not_slate = |rgb: (u8, u8, u8)| {
+            rgb.0.abs_diff(49) > 28 || rgb.1.abs_diff(72) > 28 || rgb.2.abs_diff(115) > 28
+        };
+        let is_slate = |rgb: (u8, u8, u8)| {
+            rgb.0.abs_diff(49) <= 15 && rgb.1.abs_diff(72) <= 15 && rgb.2.abs_diff(115) <= 15
+        };
+        let is_not_amber = |rgb: (u8, u8, u8)| {
+            rgb.0.abs_diff(138) > 28 || rgb.1.abs_diff(96) > 28 || rgb.2.abs_diff(36) > 28
+        };
+        let is_amber = |rgb: (u8, u8, u8)| {
+            rgb.0.abs_diff(138) <= 15 && rgb.1.abs_diff(96) <= 15 && rgb.2.abs_diff(36) <= 15
+        };
+        let is_not_bg = |rgb: (u8, u8, u8)| {
+            rgb.0.abs_diff(bg_rgb.0) > 20
+                || rgb.1.abs_diff(bg_rgb.1) > 20
+                || rgb.2.abs_diff(bg_rgb.2) > 20
+        };
+
+        // 1. U+F07C (col 2): open folder renders crisp bright foreground + slate background.
+        let b_open_folder = cell_pixel_bounds(&h.app.meta, &h.app.state, 2, 0, scale);
+        let folder_fg = count_matching_pixels(pixels, stride, b_open_folder, is_not_slate);
+        let folder_bg = count_matching_pixels(pixels, stride, b_open_folder, is_slate);
+        assert!(
+            folder_fg >= 10 && folder_bg >= 15,
+            "scale={scale}: expected crisp vector U+F07C open folder, got fg={folder_fg}, bg={folder_bg}"
+        );
+
+        // 2. U+F017 (col 8): clock renders crisp bright circle + hands over amber background.
+        let b_clock = cell_pixel_bounds(&h.app.meta, &h.app.state, 8, 0, scale);
+        let clock_fg = count_matching_pixels(pixels, stride, b_clock, is_not_amber);
+        let clock_bg = count_matching_pixels(pixels, stride, b_clock, is_amber);
+        assert!(
+            clock_fg >= 10 && clock_bg >= 15,
+            "scale={scale}: expected crisp vector U+F017 clock, got fg={clock_fg}, bg={clock_bg}"
+        );
+
+        // 3. U+F07B (row 1 col 0): closed folder renders crisp non-background foreground pixels.
+        let b_closed_folder = cell_pixel_bounds(&h.app.meta, &h.app.state, 0, 1, scale);
+        let closed_fg = count_matching_pixels(pixels, stride, b_closed_folder, is_not_bg);
+        assert!(
+            closed_fg >= 10,
+            "scale={scale}: expected crisp vector U+F07B closed folder, got fg={closed_fg}"
+        );
+    }
+}

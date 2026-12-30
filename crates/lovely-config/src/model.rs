@@ -357,6 +357,9 @@ pub struct PromptConfig {
     pub nerd_icons: bool,
     #[serde(default = "default_prompt_duration_threshold_ms")]
     pub duration_threshold_ms: u64,
+    /// Custom symbol/icon/text rendered before the path segment (empty = none / default).
+    #[serde(default)]
+    pub prefix: String,
 }
 
 impl Default for PromptConfig {
@@ -368,7 +371,29 @@ impl Default for PromptConfig {
             show_exit_code: true,
             nerd_icons: false,
             duration_threshold_ms: default_prompt_duration_threshold_ms(),
+            prefix: String::new(),
         }
+    }
+}
+
+impl PromptConfig {
+    /// Maximum number of Unicode scalar values permitted in `prefix`.
+    pub const MAX_PREFIX_CHARS: usize = 16;
+
+    /// Strip control characters, trim outer whitespace, and safely truncate to `MAX_PREFIX_CHARS`.
+    pub fn sanitize_prefix(raw: &str) -> String {
+        let no_ctrl: String = raw.chars().filter(|&c| !c.is_control()).collect();
+        no_ctrl
+            .trim()
+            .chars()
+            .take(Self::MAX_PREFIX_CHARS)
+            .collect()
+    }
+
+    /// Normalize prompt fields into safe bounds.
+    pub fn sanitize(&mut self) {
+        self.duration_threshold_ms = self.duration_threshold_ms.clamp(100, 60_000);
+        self.prefix = Self::sanitize_prefix(&self.prefix);
     }
 }
 
@@ -1077,8 +1102,7 @@ impl AppConfig {
         );
 
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(500, 200_000);
-        self.terminal.prompt.duration_threshold_ms =
-            self.terminal.prompt.duration_threshold_ms.clamp(100, 60_000);
+        self.terminal.prompt.sanitize();
 
         self.window.width = clamp_finite(self.window.width, default_window_width(), 640.0, 7680.0);
         self.window.height =

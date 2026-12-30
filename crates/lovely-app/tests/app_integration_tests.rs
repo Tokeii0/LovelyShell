@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use cpui::{Bitmap, ClipboardImage, FontSet, Key, KeyCode, Mods, Shortcut, Snapshot};
 use cpui_test::{Harness, Role, Setup};
 use lovely_ai::{ConnectionTestResult, InlineAiMode};
-use lovely_config::{AiProvider, AppConfig, PromptStyle, WallpaperFit, WallpaperScope};
+use lovely_config::{AiProvider, AppConfig, BackdropMode, PromptStyle, WallpaperFit, WallpaperScope};
 use lovely_ui::app::{LovelyApp, clean_shell_osc_title};
 use lovely_ui::settings_view::FontSlot;
 use lovely_ui::wallpaper::WallpaperImage;
@@ -480,6 +480,98 @@ fn sidebar_sysmon_clean_osc_titles_and_live_ai_autocomplete_test() {
 }
 
 #[test]
+fn consecutive_backdrop_clicks_update_config_and_chrome_every_time() {
+    let mut h = make_demo_harness("mist-dusk");
+    assert_eq!(h.app.config().appearance.backdrop, BackdropMode::Mica);
+
+    // Open Settings via Ctrl+, on 外观 tab where 背景材质 chips are directly visible.
+    h.shortcut(Shortcut {
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+        key: KeyCode::Char(','),
+    });
+    assert!(h.app.is_settings_open());
+
+    let chrome_px = |h: &Harness<LovelyApp>| pixel_at(h.snapshot(), 360, 17);
+    let mica_px = chrome_px(&h);
+
+    // Click 1: Mica -> Mica Alt
+    let chip_mica_alt = h.get(Role::Label, "Mica Alt");
+    h.click_at(chip_mica_alt.center());
+    h.frame();
+    assert_eq!(h.app.config().appearance.backdrop, BackdropMode::MicaAlt);
+    let mica_alt_px = chrome_px(&h);
+    assert_ne!(
+        mica_px, mica_alt_px,
+        "1st click (Mica -> Mica Alt) must visibly update chrome material"
+    );
+
+    // Click 2: Mica Alt -> 亚克力
+    let chip_acrylic = h.get(Role::Label, "亚克力");
+    h.click_at(chip_acrylic.center());
+    h.frame();
+    assert_eq!(h.app.config().appearance.backdrop, BackdropMode::Acrylic);
+    let acrylic_px = chrome_px(&h);
+    assert_ne!(
+        mica_alt_px, acrylic_px,
+        "2nd click (Mica Alt -> 亚克力) must visibly update chrome material"
+    );
+
+    // Click 3: 亚克力 -> 纯色
+    let chip_none = h.get(Role::Label, "纯色");
+    h.click_at(chip_none.center());
+    h.frame();
+    assert_eq!(h.app.config().appearance.backdrop, BackdropMode::None);
+    let none_px = chrome_px(&h);
+    assert_ne!(
+        acrylic_px, none_px,
+        "3rd click (亚克力 -> 纯色) must visibly update chrome material"
+    );
+
+    // Click 4: 纯色 -> Mica
+    let chip_mica = h.get(Role::Label, "Mica");
+    h.click_at(chip_mica.center());
+    h.frame();
+    assert_eq!(h.app.config().appearance.backdrop, BackdropMode::Mica);
+    let back_mica_px = chrome_px(&h);
+    assert_ne!(
+        none_px, back_mica_px,
+        "4th click (纯色 -> Mica) must visibly update chrome material"
+    );
+    assert_eq!(back_mica_px, mica_px);
+}
+
+#[test]
+fn custom_prompt_prefix_and_vector_folder_icon_render_in_full_app() {
+    let mut h = make_demo_harness("mist-dusk");
+    let baseline_pixels = h.snapshot().pixels.clone();
+
+    // 1. Custom symbol prefix `✦`
+    h.app.set_prompt_config(|p| {
+        p.prefix = "✦".into();
+    });
+    h.frame();
+    assert_eq!(h.app.config().terminal.prompt.prefix, "✦");
+    let star_pixels = h.snapshot().pixels.clone();
+    assert_ne!(baseline_pixels, star_pixels);
+    assert!(distinct_color_count(h.snapshot()) > 15);
+
+    // 2. Vector folder glyph (`\u{F07C}`) + clock glyph (`nerd_icons = true`) renders crisply without panics
+    h.app.set_prompt_config(|p| {
+        p.prefix = "\u{F07C}".into();
+        p.nerd_icons = true;
+    });
+    h.frame();
+    assert_eq!(h.app.config().terminal.prompt.prefix, "\u{F07C}");
+    let folder_pixels = h.snapshot().pixels.clone();
+    assert_ne!(star_pixels, folder_pixels);
+    assert_ne!(baseline_pixels, folder_pixels);
+    assert!(distinct_color_count(h.snapshot()) > 15);
+}
+
+#[test]
 fn sidebar_sections_and_toggle_work_end_to_end() {
     let mut h = make_demo_harness("mist-dusk");
     for section in SidebarSection::ALL {
@@ -802,4 +894,40 @@ fn export_visual_screenshots_when_requested() {
         out.join("18_settings_ai_autocomplete.png"),
     )
     .expect("save 18");
+    h_dark.key(Key::Escape);
+    h_dark.key(Key::Escape);
+
+    // 19: Dark `薄雾暮色` with custom prompt prefix `✦` + Settings `终端 -> 命令行提示符` (`路径前缀` + presets)
+    h_dark.app.set_prompt_config(|p| {
+        p.style = PromptStyle::Powerline;
+        p.prefix = "✦".into();
+    });
+    h_dark.app.open_settings(SettingsTab::Terminal);
+    h_dark.frame();
+    save_snapshot_png(
+        h_dark.snapshot(),
+        out.join("19_custom_prefix_and_settings.png"),
+    )
+    .expect("save 19");
+
+    // 20: Light `薄雾晨霜` switched live via consecutive clicks (`Mica Alt` -> `亚克力`) showing frosted Acrylic chrome
+    let mut h_acrylic = make_demo_harness("mist-frost");
+    h_acrylic.app.set_prompt_config(|p| {
+        p.style = PromptStyle::Powerline;
+        p.prefix = "✦".into();
+    });
+    h_acrylic.app.open_settings(SettingsTab::Appearance);
+    h_acrylic.frame();
+    let mica_alt_btn = h_acrylic.get(Role::Label, "Mica Alt");
+    h_acrylic.click_at(mica_alt_btn.center());
+    h_acrylic.frame();
+    let acrylic_btn = h_acrylic.get(Role::Label, "亚克力");
+    h_acrylic.click_at(acrylic_btn.center());
+    h_acrylic.key(Key::Escape);
+    h_acrylic.frame();
+    save_snapshot_png(
+        h_acrylic.snapshot(),
+        out.join("20_backdrop_acrylic_light.png"),
+    )
+    .expect("save 20");
 }

@@ -2,7 +2,7 @@ use cpui::{App, Bitmap, ClipboardImage, FontKind, Key, Ui};
 use cpui_test::{Harness, Role, Setup};
 use lovely_ai::ConnectionTestResult;
 use lovely_config::{
-    AiProvider, AppConfig, ColorRgb, KeyAction, PromptStyle, ShellKind, ShellProfile,
+    AiProvider, AppConfig, BackdropMode, ColorRgb, KeyAction, PromptStyle, ShellKind, ShellProfile,
     WallpaperFit, WallpaperScope, builtin_themes, resolve_theme,
 };
 use lovely_ui::command_palette::*;
@@ -691,12 +691,55 @@ fn cpui_test_settings_terminal_prompt_controls() {
     );
     h.frame();
 
-    // Prompt section & sub-toggles are visible immediately under 终端 tab when style != Off.
+    // Prompt section, prefix controls & sub-toggles are visible under 终端 tab when style != Off.
     assert!(h.find(Role::Label, "命令行提示符").is_some());
+    assert!(h.find(Role::Label, "路径前缀").is_some());
+    assert!(h.find(Role::TextInput, "路径前缀").is_some());
     assert!(h.find(Role::Switch, "显示 Git 分支").is_some());
     assert!(h.find(Role::Switch, "显示执行耗时").is_some());
     assert!(h.find(Role::Switch, "显示退出码").is_some());
     assert!(h.find(Role::Switch, "Nerd Font 图标").is_some());
+
+    // Quick-pick prefix presets: ✦ -> 文件夹 (\u{F07C}) -> 无 ("")
+    let star_chip = h.get(Role::Label, "✦");
+    h.click_at(star_chip.center());
+    assert_eq!(h.app.state.draft.terminal.prompt.prefix, "✦");
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.terminal.prompt.prefix == "✦"
+    ));
+
+    let folder_chip = h.get(Role::Label, "文件夹");
+    h.click_at(folder_chip.center());
+    assert_eq!(h.app.state.draft.terminal.prompt.prefix, "\u{F07C}");
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.terminal.prompt.prefix == "\u{F07C}"
+    ));
+    // Text input must NOT display raw PUA U+F07C (no tofu □ in UI font).
+    let prefix_input = h.get(Role::TextInput, "路径前缀");
+    assert_ne!(
+        prefix_input.node.value().unwrap_or_default(),
+        "\u{F07C}",
+        "folder preset must not show raw PUA glyph inside UI text_input"
+    );
+
+    // Typing custom text directly while folder preset is active cleanly replaces it.
+    h.click(Role::TextInput, "路径前缀");
+    h.type_text("小爱");
+    assert_eq!(h.app.state.draft.terminal.prompt.prefix, "小爱");
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.terminal.prompt.prefix == "小爱"
+    ));
+
+    let none_chip = h.get(Role::Label, "无");
+    h.click_at(none_chip.center());
+    assert_eq!(h.app.state.draft.terminal.prompt.prefix, "");
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.terminal.prompt.prefix.is_empty()
+    ));
 
     // Switch style 彩块 -> 简约
     let starship_chip = h.get(Role::Label, "简约");
@@ -708,7 +751,9 @@ fn cpui_test_settings_terminal_prompt_controls() {
             if saved.terminal.prompt.style == PromptStyle::Starship
     ));
 
-    // Toggle Nerd Font 图标 switch on
+    // Scroll slightly to bring Nerd Font 图标 comfortably into the scroll viewport, then toggle on.
+    h.scroll_at((680.0, 380.0), 0.0, 160.0);
+    h.frame();
     h.click(Role::Switch, "Nerd Font 图标");
     assert!(h.app.state.draft.terminal.prompt.nerd_icons);
     assert!(matches!(
@@ -716,7 +761,9 @@ fn cpui_test_settings_terminal_prompt_controls() {
         Some(SettingsAction::Save(saved)) if saved.terminal.prompt.nerd_icons
     ));
 
-    // Switch style to 原生 (Off) -> sub-toggles hide cleanly
+    // Scroll back up and switch style to 原生 (Off) -> prefix controls & sub-toggles hide cleanly.
+    h.scroll_at((680.0, 380.0), 0.0, -160.0);
+    h.frame();
     let off_chip = h.get(Role::Label, "原生");
     h.click_at(off_chip.center());
     assert_eq!(h.app.state.draft.terminal.prompt.style, PromptStyle::Off);
@@ -724,8 +771,66 @@ fn cpui_test_settings_terminal_prompt_controls() {
         h.app.actions.last(),
         Some(SettingsAction::Save(saved)) if saved.terminal.prompt.style == PromptStyle::Off
     ));
+    assert!(h.find(Role::TextInput, "路径前缀").is_none());
     assert!(h.find(Role::Switch, "显示 Git 分支").is_none());
     assert!(h.find(Role::Switch, "Nerd Font 图标").is_none());
+}
+
+#[test]
+fn cpui_test_settings_backdrop_consecutive_multi_clicks() {
+    for theme_id in ["mist-dusk", "mist-frost"] {
+        let mut cfg = AppConfig::default();
+        cfg.appearance.theme_id = theme_id.into();
+        cfg.appearance.backdrop = BackdropMode::Mica;
+        let tokens = UiTokens::from_config(&cfg);
+        let mut state = SettingsState::new(&cfg);
+        state.open_with(&cfg);
+        state.active_tab = SettingsTab::Appearance;
+
+        let app = SettingsHarnessApp {
+            state,
+            tokens,
+            actions: Vec::new(),
+        };
+        let mut h = Harness::with(
+            Setup::new()
+                .size(1120, 760)
+                .theme(tokens.to_cpui_theme())
+                .motion(false),
+            app,
+        );
+        h.frame();
+
+        let sequence = [
+            (BackdropMode::MicaAlt, "Mica Alt"),
+            (BackdropMode::Acrylic, "亚克力"),
+            (BackdropMode::None, "纯色"),
+            (BackdropMode::Mica, "Mica"),
+        ];
+
+        let mut prev_chrome = h.app.tokens.chrome_bg;
+        for (idx, &(expected, label)) in sequence.iter().enumerate() {
+            let chip = h.get(Role::Label, label);
+            h.click_at(chip.center());
+
+            assert_eq!(
+                h.app.state.draft.appearance.backdrop, expected,
+                "{theme_id} click #{idx} ({label}) must update draft.appearance.backdrop"
+            );
+            assert!(
+                matches!(
+                    h.app.actions.last(),
+                    Some(SettingsAction::Save(saved)) if saved.appearance.backdrop == expected
+                ),
+                "{theme_id} click #{idx} ({label}) must emit SettingsAction::Save({expected:?})"
+            );
+            assert_ne!(
+                h.app.tokens.chrome_bg, prev_chrome,
+                "{theme_id} click #{idx} ({label}) must visibly change chrome_bg token"
+            );
+            prev_chrome = h.app.tokens.chrome_bg;
+        }
+    }
 }
 
 #[test]

@@ -16,8 +16,9 @@ use lovely_term::{
     Side, SplitAxis, SplitNode, SplitterPath, TermColor, TermKey, TermModeFlags, TermWakeupEvent,
     TerminalSession, ZSH_RC_SCRIPT, build_cmd_prompt_env, detect_link_at, detect_links_in_line,
     encode_alternate_scroll, encode_focus, encode_key, encode_mouse_sgr, encode_paste,
-    parse_osc7_cwd, parse_porcelain_v2, prepare_launch_in_dir, prepare_launch_in_dir_with_prompt,
-    query_git_status, sync_prompt_env_file_in_dir, truncate_tail_utf8, unescape_osc633_e,
+    encode_prompt_prefix_hex, parse_osc7_cwd, parse_porcelain_v2, prepare_launch_in_dir,
+    prepare_launch_in_dir_with_prompt, query_git_status, sync_prompt_env_file_in_dir,
+    truncate_tail_utf8, unescape_osc633_e,
 };
 use uuid::Uuid;
 
@@ -830,7 +831,7 @@ fn live_powershell_conpty_zero_invasive_osc_integration_and_clean_close() {
 fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
     let dir = std::env::temp_dir().join(format!("lovelyshell-prompt-test-{}", Uuid::new_v4()));
 
-    // 1. Atomic LF-only `prompt.env` serialization & threshold clamping.
+    // 1. Atomic LF-only `prompt.env` serialization, threshold clamping & UTF-8 hex prefix.
     let cfg = PromptConfig {
         style: PromptStyle::Starship,
         show_git: true,
@@ -838,7 +839,10 @@ fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
         show_exit_code: true,
         nerd_icons: true,
         duration_threshold_ms: 42, // clamped to 100
+        prefix: "  小爱\r\n  ".into(),
     };
+    assert_eq!(encode_prompt_prefix_hex("✦"), "e29ca6");
+    assert_eq!(encode_prompt_prefix_hex("小爱"), "e5b08fe788b1");
     let env_path = sync_prompt_env_file_in_dir(&dir, &cfg, false).expect("sync prompt.env");
     let raw = std::fs::read(&env_path).expect("read prompt.env");
     assert!(!raw.contains(&b'\r'), "prompt.env must be strictly LF-only");
@@ -850,6 +854,7 @@ fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
     assert!(text.contains("LOVELYSHELL_PROMPT_NERD=1\n"));
     assert!(text.contains("LOVELYSHELL_PROMPT_THRESHOLD_MS=100\n"));
     assert!(text.contains("LOVELYSHELL_PROMPT_DARK=0\n"));
+    assert!(text.contains("LOVELYSHELL_PROMPT_PREFIX_HEX=e5b08fe788b1\n"));
 
     // 2. Script hygiene: PS 5.1 compatibility (no PS7-only `` `e ``) & LF-only POSIX scripts.
     assert!(
@@ -907,6 +912,31 @@ fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
     );
     assert!(off.is_none(), "PromptStyle::Off must not override CMD PROMPT");
 
+    // 3b. CMD `PROMPT` with custom prefix (`✦`, `小爱`, `$` escaping) overrides nerd folder icon.
+    let cmd_star_prefix = build_cmd_prompt_env(
+        &PromptConfig {
+            style: PromptStyle::Powerline,
+            nerd_icons: true,
+            prefix: "✦".into(),
+            ..PromptConfig::default()
+        },
+        true,
+    )
+    .expect("cmd custom prefix");
+    assert!(cmd_star_prefix.contains(" ✦ $P "));
+    assert!(!cmd_star_prefix.contains('\u{F07C}'));
+
+    let cmd_cjk_dollar = build_cmd_prompt_env(
+        &PromptConfig {
+            style: PromptStyle::Minimal,
+            prefix: "小爱$1".into(),
+            ..PromptConfig::default()
+        },
+        true,
+    )
+    .expect("cmd cjk + dollar");
+    assert!(cmd_cjk_dollar.contains("小爱$$1 $P"));
+
     // 4. `prepare_launch_in_dir_with_prompt` propagates prompt.env, WSLENV, and CMD PROMPT.
     let base_prof = ShellProfile {
         id: "wsl-test".into(),
@@ -930,6 +960,7 @@ fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
     let wslenv = wsl_spec.env.get("WSLENV").expect("WSLENV present");
     assert!(wslenv.contains("LOVELYSHELL_PROMPT_FILE/p"));
     assert!(wslenv.contains("LOVELYSHELL_PROMPT_STYLE"));
+    assert!(wslenv.contains("LOVELYSHELL_PROMPT_PREFIX_HEX"));
 
     let cmd_prof = ShellProfile {
         shell_kind: ShellKind::Cmd,
@@ -969,16 +1000,18 @@ fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
         );
 
         let script_posix = bash_script.to_string_lossy().replace('\\', "/");
+        let hex_cjk = encode_prompt_prefix_hex("小爱");
+        let hex_star = encode_prompt_prefix_hex("✦");
+        let hex_meta = encode_prompt_prefix_hex("$`\\");
         let dry_run = std::process::Command::new(git_bash_exe)
             .args([
                 "-c",
                 &format!(
-                    "PS1='$ '; source '{script_posix}'; \
-                     LOVELYSHELL_PROMPT_FILE=''; \
-                     LOVELYSHELL_PROMPT_STYLE=powerline __ls_build_ps1; [[ \"$PS1\" == *'133;A'* && \"$PS1\" == *'\\[\\x1b['* || \"$PS1\" == *$'\\xee\\x82\\xb6'* ]] || exit 11; \
-                     LOVELYSHELL_PROMPT_STYLE=starship __ls_build_ps1; [[ \"$PS1\" == *$'\\xe2\\x9d\\xaf'* ]] || exit 12; \
-                     LOVELYSHELL_PROMPT_STYLE=minimal __ls_build_ps1; [[ \"$PS1\" == *$'\\xe2\\x9d\\xaf'* ]] || exit 13; \
-                     LOVELYSHELL_PROMPT_STYLE=off __ls_build_ps1; [[ \"$PS1\" == *'$ '* ]] || exit 14"
+                    "PS1='$ '; source '{script_posix}'; LOVELYSHELL_PROMPT_FILE=''; \
+                     LOVELYSHELL_PROMPT_PREFIX_HEX='{hex_star}' LOVELYSHELL_PROMPT_STYLE=powerline __ls_build_ps1; printf 'P1=%s\\n' \"$PS1\"; \
+                     LOVELYSHELL_PROMPT_PREFIX_HEX='{hex_cjk}' LOVELYSHELL_PROMPT_STYLE=starship __ls_build_ps1; printf 'P2=%s\\n' \"$PS1\"; \
+                     LOVELYSHELL_PROMPT_PREFIX_HEX='{hex_meta}' LOVELYSHELL_PROMPT_STYLE=minimal __ls_build_ps1; printf 'P3=%s\\n' \"$PS1\"; \
+                     LOVELYSHELL_PROMPT_PREFIX_HEX='' LOVELYSHELL_PROMPT_STYLE=off __ls_build_ps1; printf 'P4=%s\\n' \"$PS1\""
                 ),
             ])
             .output()
@@ -989,6 +1022,15 @@ fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
             dry_run.status.code(),
             String::from_utf8_lossy(&dry_run.stderr)
         );
+        let out = String::from_utf8_lossy(&dry_run.stdout);
+        let p1 = out.lines().find(|l| l.starts_with("P1=")).expect("P1 line");
+        let p2 = out.lines().find(|l| l.starts_with("P2=")).expect("P2 line");
+        let p3 = out.lines().find(|l| l.starts_with("P3=")).expect("P3 line");
+        let p4 = out.lines().find(|l| l.starts_with("P4=")).expect("P4 line");
+        assert!(p1.contains("133;A") && p1.contains('\u{E0B6}') && p1.contains("✦ "), "P1={p1}");
+        assert!(p2.contains('\u{276F}') && p2.contains("小爱 "), "P2={p2}");
+        assert!(p3.contains('\u{276F}') && p3.contains(r"\$\`\\ "), "P3={p3}");
+        assert!(p4.contains("$ "), "P4={p4}");
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1125,6 +1167,110 @@ fn live_powershell_conpty_default_powerline_prompt_emits_truecolor_glyphs_and_os
     assert!(
         saw_starship_prompt,
         "expected live hot-reloaded Starship prompt (no U+E0B6/U+E0B4) after updating prompt.env"
+    );
+
+    let t0 = Instant::now();
+    session.kill_and_wait();
+    let _ = std::fs::remove_dir_all(&hot_dir);
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "PowerShell ConPTY teardown took too long: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn live_powershell_conpty_custom_prefix_and_live_hot_reload() {
+    let hot_dir = std::env::temp_dir().join(format!("lovelyshell-ps5-prefix-{}", Uuid::new_v4()));
+    let initial_prompt = PromptConfig {
+        style: PromptStyle::Powerline,
+        prefix: "✦".into(),
+        ..PromptConfig::default()
+    };
+    let hot_env_file = sync_prompt_env_file_in_dir(&hot_dir, &initial_prompt, true)
+        .expect("write initial custom-prefix prompt.env");
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "LOVELYSHELL_PROMPT_FILE".to_string(),
+        hot_env_file.to_string_lossy().into_owned(),
+    );
+
+    let profile = ShellProfile {
+        id: "ps5-prefix-live".into(),
+        name: "Windows PowerShell".into(),
+        shell_kind: ShellKind::PowerShell5,
+        program: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+        args: vec!["-NoProfile".into()],
+        working_dir: Some(env!("CARGO_MANIFEST_DIR").to_string()),
+        env,
+        shell_integration: true,
+        icon: "terminal".into(),
+        wsl_distro: None,
+        auto_discovered: false,
+    };
+
+    let session = TerminalSession::spawn_with_prompt(
+        &profile,
+        120,
+        24,
+        SessionOptions::default(),
+        &initial_prompt,
+        Arc::new(|_| {}),
+    )
+    .expect("spawn powershell.exe with custom prefix");
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut saw_star_prefix = false;
+    while Instant::now() < deadline {
+        if session.shell_integration_active() && session.cwd().is_some() {
+            let snap = session.snapshot();
+            if (0..snap.rows).any(|r| {
+                let l = snap.line_text(r);
+                l.contains('\u{E0B6}') && l.contains("✦ ")
+            }) {
+                saw_star_prefix = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_star_prefix,
+        "expected custom '✦ ' prefix inside live PS 5.1 Powerline prompt"
+    );
+
+    // Hot-reload custom prefix from `✦` -> `小爱` via `sync_prompt_env_file_in_dir` and press Enter!
+    sync_prompt_env_file_in_dir(
+        &hot_dir,
+        &PromptConfig {
+            style: PromptStyle::Powerline,
+            prefix: "小爱".into(),
+            ..PromptConfig::default()
+        },
+        true,
+    )
+    .expect("update prompt.env prefix to 小爱");
+    session.write_bytes(b"Write-Output 'PREFIX_HOT_RELOAD'\r");
+
+    let hot_deadline = Instant::now() + Duration::from_secs(8);
+    let mut saw_cjk_prefix = false;
+    while Instant::now() < hot_deadline {
+        let snap = session.snapshot();
+        let lines: Vec<String> = (0..snap.rows).map(|r| snap.line_text(r)).collect();
+        if let Some(marker_row) = lines.iter().position(|l| l.contains("PREFIX_HOT_RELOAD"))
+            && lines[(marker_row + 1)..]
+                .iter()
+                .any(|l| l.contains('\u{E0B6}') && l.contains("小爱 "))
+        {
+            saw_cjk_prefix = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_cjk_prefix,
+        "expected live hot-reloaded '小爱 ' prefix on next Enter in PS 5.1 ConPTY"
     );
 
     let t0 = Instant::now();

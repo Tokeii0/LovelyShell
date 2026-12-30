@@ -72,6 +72,7 @@ fn default_config_toml_roundtrip_and_partial_defaults() {
     assert!(cfg.terminal.prompt.show_exit_code);
     assert!(!cfg.terminal.prompt.nerd_icons);
     assert_eq!(cfg.terminal.prompt.duration_threshold_ms, 500);
+    assert_eq!(cfg.terminal.prompt.prefix, "");
     assert_eq!(PromptStyle::ALL.len(), 4);
     assert_eq!(PromptStyle::Powerline.label(), "彩块");
     assert_eq!(PromptStyle::Starship.label(), "简约");
@@ -196,6 +197,31 @@ temperature = 0.7
     parsed.terminal.prompt.duration_threshold_ms = 999_999;
     parsed.sanitize();
     assert_eq!(parsed.terminal.prompt.duration_threshold_ms, 60_000);
+
+    // Custom prompt prefix TOML roundtrip (`✦`, `小爱`, Nerd Font `\u{F07C}`) & sanitization.
+    for sample in ["✦", "小爱", "\u{F07C}"] {
+        let mut p_cfg = AppConfig::default();
+        p_cfg.terminal.prompt.prefix = sample.into();
+        let toml_str = toml::to_string_pretty(&p_cfg).expect("serialize prefix");
+        let rt: AppConfig = toml::from_str(&toml_str).expect("deserialize prefix");
+        assert_eq!(rt.terminal.prompt.prefix, sample);
+    }
+
+    let mut dirty_prefix_cfg = AppConfig::default();
+    dirty_prefix_cfg.terminal.prompt.prefix = " \r\n\0\x1b✦\x1f小爱\x7f  ".into();
+    dirty_prefix_cfg.sanitize();
+    assert_eq!(dirty_prefix_cfg.terminal.prompt.prefix, "✦小爱");
+
+    dirty_prefix_cfg.terminal.prompt.prefix = "🌸一二三四五六七八九十甲乙丙丁戊己庚辛".into();
+    dirty_prefix_cfg.sanitize();
+    assert_eq!(
+        dirty_prefix_cfg.terminal.prompt.prefix.chars().count(),
+        PromptConfig::MAX_PREFIX_CHARS
+    );
+    assert_eq!(
+        dirty_prefix_cfg.terminal.prompt.prefix,
+        "🌸一二三四五六七八九十甲乙丙丁戊"
+    );
 
     parsed.appearance.wallpaper.path = Some("  C:\\Wallpapers\\mist.png  ".into());
     parsed.sanitize();

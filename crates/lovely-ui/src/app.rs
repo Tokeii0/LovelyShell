@@ -20,7 +20,7 @@ use lovely_ai::{
 use lovely_config::{
     AiConfig, AppConfig, BackdropMode, ConfigEvent, ConfigManager, HistoryEntry, HistoryStore,
     KeyAction, KeyChord, KeyCode as ConfigKeyCode, KeybindingMap, Modifiers as ConfigModifiers,
-    SessionState, SessionStore, ShellKind, ShellProfile, SnippetEntry, SnippetStore,
+    PromptConfig, SessionState, SessionStore, ShellKind, ShellProfile, SnippetEntry, SnippetStore,
     SplitNodeState, SshHostEntry, SshStore, TabState, ThemePalette, WallpaperConfig,
     WallpaperScope, WorkspaceState, builtin_themes,
 };
@@ -240,7 +240,7 @@ impl LovelyApp {
         let paths = config_mgr.paths().clone();
         let config = config_mgr.config().clone();
         let palette = config.theme();
-        let tokens = UiTokens::from_palette(&palette);
+        let tokens = UiTokens::from_config(&config);
         let keymap = config.keybinding_map();
 
         let waker_slot = Arc::new(OnceLock::new());
@@ -394,7 +394,7 @@ impl LovelyApp {
         config.sanitize();
 
         let palette = config.theme();
-        let tokens = UiTokens::from_palette(&palette);
+        let tokens = UiTokens::from_config(&config);
         let keymap = config.keybinding_map();
         let mut settings_state = SettingsState::new(&config);
         settings_state.set_system_fonts(list_installed_fonts());
@@ -546,6 +546,14 @@ impl LovelyApp {
         f(&mut cfg.ai);
         self.apply_config_update(cfg, false);
         self.settings_state.draft.ai = self.config.ai.clone();
+    }
+
+    /// Mutate built-in prompt beautifier settings directly in headless integration tests & demos.
+    pub fn set_prompt_config(&mut self, f: impl FnOnce(&mut PromptConfig)) {
+        let mut cfg = self.config.clone();
+        f(&mut cfg.terminal.prompt);
+        self.apply_config_update(cfg, false);
+        self.settings_state.draft.terminal.prompt = self.config.terminal.prompt.clone();
     }
 
     /// Pre-populate AI Settings model autocomplete & connection test badge for deterministic visual demos.
@@ -1284,7 +1292,7 @@ impl LovelyApp {
         new_cfg.sanitize();
         self.config = new_cfg;
         self.palette = self.config.theme();
-        self.tokens = UiTokens::from_palette(&self.palette);
+        self.tokens = UiTokens::from_config(&self.config);
         self.keymap = self.config.keybinding_map();
         self.sync_wallpaper_cache();
 
@@ -1296,7 +1304,7 @@ impl LovelyApp {
 
         let opts = self.current_session_options();
         if self.is_headless
-            && self.palette.is_dark != prev_is_dark
+            && (self.palette.is_dark != prev_is_dark || self.config.terminal.prompt != prev_prompt)
             && let Some(primary_pid) = self.demo_primary_pane
             && self.sessions.contains_key(&primary_pid)
         {
@@ -1307,7 +1315,8 @@ impl LovelyApp {
                 opts.clone(),
                 None,
             );
-            let stream = build_demo_powerline_stream(self.palette.is_dark);
+            let stream =
+                build_demo_powerline_stream(self.palette.is_dark, &self.config.terminal.prompt);
             refreshed.feed_bytes(stream.as_bytes());
             if let Some(pane) = self.panes.get_mut(&primary_pid) {
                 pane.last_command = refreshed.last_finished_command().map(|r| LastCommandStatus {
@@ -3104,7 +3113,8 @@ impl LovelyApp {
             opts.clone(),
             None,
         );
-        let left_stream = build_demo_powerline_stream(self.palette.is_dark);
+        let left_stream =
+            build_demo_powerline_stream(self.palette.is_dark, &self.config.terminal.prompt);
         left_sess.feed_bytes(left_stream.as_bytes());
         self.demo_primary_pane = Some(left_pid);
 
@@ -3821,6 +3831,12 @@ impl App for LovelyApp {
         let before_theme_id = self.config.appearance.theme_id.clone();
         let before_font_key = font_key_for(&self.config);
         let before_wp_cfg = self.config.appearance.wallpaper.clone();
+        let before_backdrop = self.config.appearance.backdrop;
+        let before_opacity_bucket =
+            (self.config.appearance.window_opacity * 100.0).round() as u8;
+        let before_dim_bucket =
+            (self.config.appearance.inactive_pane_dim * 100.0).round() as u8;
+        let settings_saved = matches!(settings_action, Some(SettingsAction::Save(_)));
 
         // Apply all collected actions cleanly after layout declaration.
         self.handle_titlebar_actions(ui, titlebar_actions);
@@ -3847,12 +3863,25 @@ impl App for LovelyApp {
             }
         }
 
-        // If any action updated theme, fonts, or wallpaper, sync immediately and schedule a
-        // fresh frame so CPUI never displays a stale dark/light frame after a click!
+        // If any action updated theme, fonts, wallpaper, backdrop material, opacity, pane dim,
+        // or saved settings, sync immediately and schedule a fresh frame so CPUI and Win11 DWM
+        // reflect every single consecutive click with zero lag!
         let theme_changed = self.config.appearance.theme_id != before_theme_id;
         let font_changed = font_key_for(&self.config) != before_font_key;
         let wp_changed = self.config.appearance.wallpaper != before_wp_cfg;
-        if theme_changed || font_changed || wp_changed {
+        let backdrop_changed = self.config.appearance.backdrop != before_backdrop;
+        let opacity_changed =
+            (self.config.appearance.window_opacity * 100.0).round() as u8 != before_opacity_bucket;
+        let dim_changed =
+            (self.config.appearance.inactive_pane_dim * 100.0).round() as u8 != before_dim_bucket;
+        if theme_changed
+            || font_changed
+            || wp_changed
+            || backdrop_changed
+            || opacity_changed
+            || dim_changed
+            || settings_saved
+        {
             self.sync_runtime_fonts(ui);
             let now_has_wp =
                 self.config.appearance.wallpaper.is_active() && self.wallpaper_cache.has_image();
@@ -3866,6 +3895,9 @@ impl App for LovelyApp {
             );
             self.apply_dwm_if_needed(ui);
             ui.request_repaint();
+            if let Some(waker) = self.waker_slot.get() {
+                waker.wake();
+            }
         }
     }
 
@@ -4110,7 +4142,7 @@ fn cpui_shortcut_to_chord(sc: Shortcut) -> Option<KeyChord> {
     Some(KeyChord::new(mods, key))
 }
 
-fn build_demo_powerline_stream(is_dark: bool) -> String {
+fn build_demo_powerline_stream(is_dark: bool, prompt: &PromptConfig) -> String {
     // Matches the exact dark/light Win11 TrueColor Powerline palettes emitted by `lovely-term`.
     let (bg_path, fg_path, bg_git, fg_git, bg_dur, fg_dur, bg_err, fg_err) = if is_dark {
         (
@@ -4141,21 +4173,31 @@ fn build_demo_powerline_stream(is_dark: bool) -> String {
         ("21;128;61", "200;35;51", "21;128;61", "29;86;184")
     };
 
+    let custom_prefix = PromptConfig::sanitize_prefix(&prompt.prefix);
+    let path_label = if !custom_prefix.is_empty() {
+        format!("{custom_prefix} ~/LovelyShell")
+    } else if prompt.nerd_icons {
+        "\u{F07C} ~/LovelyShell".to_string()
+    } else {
+        "~/LovelyShell".to_string()
+    };
+    let clock_prefix = if prompt.nerd_icons { "\u{F017} " } else { "" };
+
     let p1 = format!(
-        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m ~/LovelyShell \
+        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m {path_label} \
          \x1b[0;38;2;{bg_path};48;2;{bg_git}m\u{E0B0}\x1b[1;38;2;{fg_git};48;2;{bg_git}m \u{E0A0} main * \
          \x1b[0m\x1b[38;2;{bg_git}m\u{E0B4}\x1b[0m \x1b[1;38;2;{chev_ok}m\u{276F}\x1b[0m "
     );
     let p2 = format!(
-        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m ~/LovelyShell \
+        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m {path_label} \
          \x1b[0;38;2;{bg_path};48;2;{bg_git}m\u{E0B0}\x1b[1;38;2;{fg_git};48;2;{bg_git}m \u{E0A0} main * \
-         \x1b[0;38;2;{bg_git};48;2;{bg_dur}m\u{E0B0}\x1b[1;38;2;{fg_dur};48;2;{bg_dur}m 1.4s \
+         \x1b[0;38;2;{bg_git};48;2;{bg_dur}m\u{E0B0}\x1b[1;38;2;{fg_dur};48;2;{bg_dur}m {clock_prefix}1.4s \
          \x1b[0m\x1b[38;2;{bg_dur}m\u{E0B4}\x1b[0m \x1b[1;38;2;{chev_ok}m\u{276F}\x1b[0m "
     );
     let p3 = format!(
-        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m ~/LovelyShell \
+        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m {path_label} \
          \x1b[0;38;2;{bg_path};48;2;{bg_git}m\u{E0B0}\x1b[1;38;2;{fg_git};48;2;{bg_git}m \u{E0A0} main * \
-         \x1b[0;38;2;{bg_git};48;2;{bg_dur}m\u{E0B0}\x1b[1;38;2;{fg_dur};48;2;{bg_dur}m 1.8s \
+         \x1b[0;38;2;{bg_git};48;2;{bg_dur}m\u{E0B0}\x1b[1;38;2;{fg_dur};48;2;{bg_dur}m {clock_prefix}1.8s \
          \x1b[0;38;2;{bg_dur};48;2;{bg_err}m\u{E0B0}\x1b[1;38;2;{fg_err};48;2;{bg_err}m \u{2717} 1 \
          \x1b[0m\x1b[38;2;{bg_err}m\u{E0B4}\x1b[0m \x1b[1;38;2;{chev_err}m\u{276F}\x1b[0m "
     );

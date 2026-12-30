@@ -33,8 +33,20 @@ pub const fn prompt_style_env_value(style: PromptStyle) -> &'static str {
     }
 }
 
-/// Build the 7 `LOVELYSHELL_PROMPT_*` environment key/value pairs for `prompt` and `is_dark`.
-pub fn prompt_env_vars(prompt: &PromptConfig, is_dark: bool) -> [(&'static str, String); 7] {
+/// Encode a sanitized custom prompt prefix into lowercase UTF-8 hex for safe transport
+/// through `prompt.env` and shell environment variables (`LOVELYSHELL_PROMPT_PREFIX_HEX`).
+pub fn encode_prompt_prefix_hex(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let clean = PromptConfig::sanitize_prefix(raw);
+    let mut out = String::with_capacity(clean.len() * 2);
+    for b in clean.as_bytes() {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Build the 8 `LOVELYSHELL_PROMPT_*` environment key/value pairs for `prompt` and `is_dark`.
+pub fn prompt_env_vars(prompt: &PromptConfig, is_dark: bool) -> [(&'static str, String); 8] {
     let threshold = prompt.duration_threshold_ms.clamp(100, 60_000);
     [
         (
@@ -61,6 +73,10 @@ pub fn prompt_env_vars(prompt: &PromptConfig, is_dark: bool) -> [(&'static str, 
         (
             "LOVELYSHELL_PROMPT_DARK",
             if is_dark { "1" } else { "0" }.to_string(),
+        ),
+        (
+            "LOVELYSHELL_PROMPT_PREFIX_HEX",
+            encode_prompt_prefix_hex(&prompt.prefix),
         ),
     ]
 }
@@ -100,7 +116,14 @@ pub fn sync_prompt_env_file_in_dir(
 ///
 /// Returns `None` when `prompt.style == PromptStyle::Off` so native `cmd.exe` defaults stay intact.
 pub fn build_cmd_prompt_env(prompt: &PromptConfig, is_dark: bool) -> Option<String> {
-    let folder_prefix = if prompt.nerd_icons { "\u{F07C} " } else { "" };
+    let custom = PromptConfig::sanitize_prefix(&prompt.prefix);
+    let path_prefix = if !custom.is_empty() {
+        format!("{} ", custom.replace('$', "$$"))
+    } else if prompt.nerd_icons {
+        "\u{F07C} ".to_string()
+    } else {
+        String::new()
+    };
     match prompt.style {
         PromptStyle::Off => None,
         PromptStyle::Powerline => {
@@ -110,7 +133,7 @@ pub fn build_cmd_prompt_env(prompt: &PromptConfig, is_dark: bool) -> Option<Stri
                 ("220;232;252", "27;58;107", "21;128;61")
             };
             Some(format!(
-                "$E[38;2;{pill_bg}m\u{E0B6}$E[1;38;2;{pill_fg};48;2;{pill_bg}m {folder_prefix}$P $E[0;38;2;{pill_bg}m\u{E0B4}$E[1;38;2;{arrow_fg}m \u{276F} $E[0m"
+                "$E[38;2;{pill_bg}m\u{E0B6}$E[1;38;2;{pill_fg};48;2;{pill_bg}m {path_prefix}$P $E[0;38;2;{pill_bg}m\u{E0B4}$E[1;38;2;{arrow_fg}m \u{276F} $E[0m"
             ))
         }
         PromptStyle::Starship => {
@@ -120,7 +143,7 @@ pub fn build_cmd_prompt_env(prompt: &PromptConfig, is_dark: bool) -> Option<Stri
                 ("29;86;184", "21;128;61")
             };
             Some(format!(
-                "$E[1;38;2;{path_fg}m{folder_prefix}$P$E[0m $E[1;38;2;{arrow_fg}m\u{276F}$E[0m "
+                "$E[1;38;2;{path_fg}m{path_prefix}$P$E[0m $E[1;38;2;{arrow_fg}m\u{276F}$E[0m "
             ))
         }
         PromptStyle::Minimal => {
@@ -130,7 +153,7 @@ pub fn build_cmd_prompt_env(prompt: &PromptConfig, is_dark: bool) -> Option<Stri
                 ("55;77;115", "21;128;61")
             };
             Some(format!(
-                "$E[38;2;{path_fg}m$P$E[0m $E[1;38;2;{arrow_fg}m\u{276F}$E[0m "
+                "$E[38;2;{path_fg}m{path_prefix}$P$E[0m $E[1;38;2;{arrow_fg}m\u{276F}$E[0m "
             ))
         }
     }
@@ -198,6 +221,22 @@ function global:__ls_osc7() {
     return ''
 }
 
+function global:__ls_decode_hex([string]$hex) {
+    if ([string]::IsNullOrEmpty($hex)) { return '' }
+    $clean = $hex.Trim()
+    if (($clean.Length -eq 0) -or (($clean.Length % 2) -ne 0)) { return '' }
+    try {
+        $len = [int]($clean.Length / 2)
+        $bytes = New-Object byte[] $len
+        for ($i = 0; $i -lt $len; $i++) {
+            $bytes[$i] = [System.Convert]::ToByte($clean.Substring($i * 2, 2), 16)
+        }
+        return [System.Text.Encoding]::UTF8.GetString($bytes)
+    } catch {
+        return ''
+    }
+}
+
 function global:__ls_read_prompt_cfg() {
     $cfg = @{
         style = if ($env:LOVELYSHELL_PROMPT_STYLE) { $env:LOVELYSHELL_PROMPT_STYLE } else { 'powerline' }
@@ -207,6 +246,7 @@ function global:__ls_read_prompt_cfg() {
         nerd = if ($env:LOVELYSHELL_PROMPT_NERD) { $env:LOVELYSHELL_PROMPT_NERD } else { '0' }
         threshold = if ($env:LOVELYSHELL_PROMPT_THRESHOLD_MS) { $env:LOVELYSHELL_PROMPT_THRESHOLD_MS } else { '500' }
         dark = if ($env:LOVELYSHELL_PROMPT_DARK) { $env:LOVELYSHELL_PROMPT_DARK } else { '1' }
+        prefix_hex = if ($env:LOVELYSHELL_PROMPT_PREFIX_HEX) { $env:LOVELYSHELL_PROMPT_PREFIX_HEX } else { '' }
     }
     $pf = $env:LOVELYSHELL_PROMPT_FILE
     if (-not [string]::IsNullOrEmpty($pf) -and [System.IO.File]::Exists($pf)) {
@@ -226,6 +266,7 @@ function global:__ls_read_prompt_cfg() {
                     'LOVELYSHELL_PROMPT_NERD' { $cfg.nerd = $v }
                     'LOVELYSHELL_PROMPT_THRESHOLD_MS' { $cfg.threshold = $v }
                     'LOVELYSHELL_PROMPT_DARK' { $cfg.dark = $v }
+                    'LOVELYSHELL_PROMPT_PREFIX_HEX' { $cfg.prefix_hex = $v }
                 }
             }
         } catch {}
@@ -369,14 +410,22 @@ function global:__ls_render_prompt($cfg, [int]$exitCode, [bool]$ranCmd, [long]$e
         if ($isDark) { '93;211;158' } else { '21;128;61' }
     }
 
+    $customPrefix = & global:__ls_decode_hex "$($cfg.prefix_hex)"
+    $pathPrefix = if ($customPrefix.Length -gt 0) {
+        "$customPrefix "
+    } elseif ($useNerd) {
+        $global:__ls_nerd_dir
+    } else {
+        ''
+    }
+
     if ($style -eq 'minimal') {
-        $p = & global:__ls_short_path $true
+        $p = "$pathPrefix$(& global:__ls_short_path $true)"
         $pathFg = if ($isDark) { '156;176;214' } else { '55;77;115' }
         return "$e[38;2;${pathFg}m$p$rst $e[1;38;2;${chevRgb}m$global:__ls_chev$rst "
     }
 
-    $pathText = & global:__ls_short_path $false
-    if ($useNerd) { $pathText = "$global:__ls_nerd_dir$pathText" }
+    $pathText = "$pathPrefix$(& global:__ls_short_path $false)"
 
     $gitText = if ($cfg.git -eq '1') { & global:__ls_git_badge } else { '' }
     $durText = ''
@@ -555,11 +604,20 @@ pub const BASH_INIT_SCRIPT: &str = concat!(
     "    printf '%s' \"$s\"\n",
     "}\n\n",
     "__ls_ps1_escape() {\n",
-    "    local s=\"$1\"\n",
-    "    s=\"${s//\\\\/\\\\\\\\}\"\n",
-    "    s=\"${s//\\$/\\\\\\$}\"\n",
-    "    s=\"${s//\\`/\\\\\\`}\"\n",
+    "    local s=\"$1\" bs='\\' dl='$' bt='`'\n",
+    "    s=\"${s//\"$bs\"/\"$bs$bs\"}\"\n",
+    "    s=\"${s//\"$dl\"/\"$bs$dl\"}\"\n",
+    "    s=\"${s//\"$bt\"/\"$bs$bt\"}\"\n",
     "    printf '%s' \"$s\"\n",
+    "}\n\n",
+    "__ls_decode_hex() {\n",
+    "    local hex=\"$1\" i len=\"${#1}\" esc_seq=\"\"\n",
+    "    (( len == 0 || len % 2 != 0 )) && return 0\n",
+    "    [[ \"$hex\" =~ ^[0-9a-fA-F]+$ ]] || return 0\n",
+    "    for ((i = 0; i < len; i += 2)); do\n",
+    "        esc_seq+=\"\\\\x${hex:i:2}\"\n",
+    "    done\n",
+    "    printf '%b' \"$esc_seq\"\n",
     "}\n\n",
     "__ls_read_prompt_cfg() {\n",
     "    __ls_p_style=\"${LOVELYSHELL_PROMPT_STYLE:-powerline}\"\n",
@@ -569,6 +627,7 @@ pub const BASH_INIT_SCRIPT: &str = concat!(
     "    __ls_p_nerd=\"${LOVELYSHELL_PROMPT_NERD:-0}\"\n",
     "    __ls_p_thresh=\"${LOVELYSHELL_PROMPT_THRESHOLD_MS:-500}\"\n",
     "    __ls_p_dark=\"${LOVELYSHELL_PROMPT_DARK:-1}\"\n",
+    "    __ls_p_prefix_hex=\"${LOVELYSHELL_PROMPT_PREFIX_HEX:-}\"\n",
     "    if [[ -n \"${LOVELYSHELL_PROMPT_FILE:-}\" && -r \"$LOVELYSHELL_PROMPT_FILE\" ]]; then\n",
     "        local k v\n",
     "        while IFS='=' read -r k v; do\n",
@@ -581,6 +640,7 @@ pub const BASH_INIT_SCRIPT: &str = concat!(
     "                LOVELYSHELL_PROMPT_NERD) __ls_p_nerd=\"$v\" ;;\n",
     "                LOVELYSHELL_PROMPT_THRESHOLD_MS) __ls_p_thresh=\"$v\" ;;\n",
     "                LOVELYSHELL_PROMPT_DARK) __ls_p_dark=\"$v\" ;;\n",
+    "                LOVELYSHELL_PROMPT_PREFIX_HEX) __ls_p_prefix_hex=\"$v\" ;;\n",
     "            esac\n",
     "        done < \"$LOVELYSHELL_PROMPT_FILE\"\n",
     "    fi\n",
@@ -696,17 +756,22 @@ pub const BASH_INIT_SCRIPT: &str = concat!(
     "    else\n",
     "        if (( is_dark )); then chev_rgb='93;211;158'; else chev_rgb='21;128;61'; fi\n",
     "    fi\n",
+    "    local custom_prefix path_prefix=\"\"\n",
+    "    custom_prefix=\"$(__ls_decode_hex \"$__ls_p_prefix_hex\")\"\n",
+    "    if [[ -n \"$custom_prefix\" ]]; then\n",
+    "        path_prefix=\"${custom_prefix} \"\n",
+    "    elif [[ \"$__ls_p_nerd\" == \"1\" ]]; then\n",
+    "        path_prefix=$'\\xef\\x81\\xbc '\n",
+    "    fi\n",
     "    local body=\"\"\n",
     "    if [[ \"$__ls_p_style\" == \"minimal\" ]]; then\n",
     "        local p_rgb p_txt\n",
     "        if (( is_dark )); then p_rgb='156;176;214'; else p_rgb='55;77;115'; fi\n",
-    "        p_txt=\"$(__ls_ps1_escape \"$(__ls_short_path 1)\")\"\n",
+    "        p_txt=\"$(__ls_ps1_escape \"${path_prefix}$(__ls_short_path 1)\")\"\n",
     "        body=\"\\[${esc}[38;2;${p_rgb}m\\]${p_txt}${rst} \\[${esc}[1;38;2;${chev_rgb}m\\]${chev}${rst} \"\n",
     "    else\n",
     "        local path_txt git_txt=\"\" dur_txt=\"\" err_txt=\"\"\n",
-    "        path_txt=\"$(__ls_short_path 0)\"\n",
-    "        [[ \"$__ls_p_nerd\" == \"1\" ]] && path_txt=$'\\xef\\x81\\xbc '\"$path_txt\"\n",
-    "        path_txt=\"$(__ls_ps1_escape \"$path_txt\")\"\n",
+    "        path_txt=\"$(__ls_ps1_escape \"${path_prefix}$(__ls_short_path 0)\")\"\n",
     "        if [[ \"$__ls_p_git\" == \"1\" ]]; then\n",
     "            git_txt=\"$(__ls_ps1_escape \"$(__ls_git_badge)\")\"\n",
     "        fi\n",
@@ -850,11 +915,20 @@ pub const ZSH_RC_SCRIPT: &str = concat!(
     "    fi\n",
     "}\n\n",
     "__ls_zsh_escape_prompt() {\n",
-    "    local s=\"$1\"\n",
+    "    local s=\"$1\" bs='\\' dl='$' bt='`'\n",
     "    s=\"${s//%/%%}\"\n",
-    "    s=\"${s//\\$/\\\\\\$}\"\n",
-    "    s=\"${s//\\`/\\\\\\`}\"\n",
+    "    s=\"${s//\"$dl\"/\"$bs$dl\"}\"\n",
+    "    s=\"${s//\"$bt\"/\"$bs$bt\"}\"\n",
     "    print -rn -- \"$s\"\n",
+    "}\n\n",
+    "__ls_zsh_decode_hex() {\n",
+    "    local hex=\"$1\" i len=\"${#1}\" esc_seq=\"\"\n",
+    "    (( len == 0 || len % 2 != 0 )) && return 0\n",
+    "    [[ \"$hex\" =~ ^[0-9a-fA-F]+$ ]] || return 0\n",
+    "    for ((i = 1; i <= len; i += 2)); do\n",
+    "        esc_seq+=\"\\\\x${hex[i,i+1]}\"\n",
+    "    done\n",
+    "    printf '%b' \"$esc_seq\"\n",
     "}\n\n",
     "__ls_zsh_read_prompt_cfg() {\n",
     "    __ls_p_style=\"${LOVELYSHELL_PROMPT_STYLE:-powerline}\"\n",
@@ -864,6 +938,7 @@ pub const ZSH_RC_SCRIPT: &str = concat!(
     "    __ls_p_nerd=\"${LOVELYSHELL_PROMPT_NERD:-0}\"\n",
     "    __ls_p_thresh=\"${LOVELYSHELL_PROMPT_THRESHOLD_MS:-500}\"\n",
     "    __ls_p_dark=\"${LOVELYSHELL_PROMPT_DARK:-1}\"\n",
+    "    __ls_p_prefix_hex=\"${LOVELYSHELL_PROMPT_PREFIX_HEX:-}\"\n",
     "    if [[ -n \"${LOVELYSHELL_PROMPT_FILE:-}\" && -r \"$LOVELYSHELL_PROMPT_FILE\" ]]; then\n",
     "        local k v\n",
     "        while IFS='=' read -r k v; do\n",
@@ -876,6 +951,7 @@ pub const ZSH_RC_SCRIPT: &str = concat!(
     "                LOVELYSHELL_PROMPT_NERD) __ls_p_nerd=\"$v\" ;;\n",
     "                LOVELYSHELL_PROMPT_THRESHOLD_MS) __ls_p_thresh=\"$v\" ;;\n",
     "                LOVELYSHELL_PROMPT_DARK) __ls_p_dark=\"$v\" ;;\n",
+    "                LOVELYSHELL_PROMPT_PREFIX_HEX) __ls_p_prefix_hex=\"$v\" ;;\n",
     "            esac\n",
     "        done < \"$LOVELYSHELL_PROMPT_FILE\"\n",
     "    fi\n",
@@ -989,17 +1065,22 @@ pub const ZSH_RC_SCRIPT: &str = concat!(
     "    else\n",
     "        if (( is_dark )); then chev_rgb='93;211;158'; else chev_rgb='21;128;61'; fi\n",
     "    fi\n",
+    "    local custom_prefix path_prefix=\"\"\n",
+    "    custom_prefix=\"$(__ls_zsh_decode_hex \"$__ls_p_prefix_hex\")\"\n",
+    "    if [[ -n \"$custom_prefix\" ]]; then\n",
+    "        path_prefix=\"${custom_prefix} \"\n",
+    "    elif [[ \"$__ls_p_nerd\" == \"1\" ]]; then\n",
+    "        path_prefix=$'\\xef\\x81\\xbc '\n",
+    "    fi\n",
     "    local body=\"\"\n",
     "    if [[ \"$__ls_p_style\" == \"minimal\" ]]; then\n",
     "        local p_rgb p_txt\n",
     "        if (( is_dark )); then p_rgb='156;176;214'; else p_rgb='55;77;115'; fi\n",
-    "        p_txt=\"$(__ls_zsh_escape_prompt \"$(__ls_zsh_short_path 1)\")\"\n",
+    "        p_txt=\"$(__ls_zsh_escape_prompt \"${path_prefix}$(__ls_zsh_short_path 1)\")\"\n",
     "        body=\"%{${esc}[38;2;${p_rgb}m%}${p_txt}${rst} %{${esc}[1;38;2;${chev_rgb}m%}${chev}${rst} \"\n",
     "    else\n",
     "        local path_txt git_txt=\"\" dur_txt=\"\" err_txt=\"\"\n",
-    "        path_txt=\"$(__ls_zsh_short_path 0)\"\n",
-    "        [[ \"$__ls_p_nerd\" == \"1\" ]] && path_txt=$'\\xef\\x81\\xbc '\"$path_txt\"\n",
-    "        path_txt=\"$(__ls_zsh_escape_prompt \"$path_txt\")\"\n",
+    "        path_txt=\"$(__ls_zsh_escape_prompt \"${path_prefix}$(__ls_zsh_short_path 0)\")\"\n",
     "        if [[ \"$__ls_p_git\" == \"1\" ]]; then\n",
     "            git_txt=\"$(__ls_zsh_escape_prompt \"$(__ls_zsh_git_badge)\")\"\n",
     "        fi\n",
@@ -1290,7 +1371,7 @@ fn prepare_launch_inner(
                     "LOVELYSHELL_PROMPT_STYLE:LOVELYSHELL_PROMPT_GIT:",
                     "LOVELYSHELL_PROMPT_DURATION:LOVELYSHELL_PROMPT_EXIT:",
                     "LOVELYSHELL_PROMPT_NERD:LOVELYSHELL_PROMPT_THRESHOLD_MS:",
-                    "LOVELYSHELL_PROMPT_DARK"
+                    "LOVELYSHELL_PROMPT_DARK:LOVELYSHELL_PROMPT_PREFIX_HEX"
                 ),
             );
 

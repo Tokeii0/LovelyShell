@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 
-use cpui::{Color, IconName, Place, Rect, Response, Sizing, Ui};
+use cpui::{Color, CursorIcon, IconName, Place, Rect, Response, Sizing, Ui};
 
 use crate::theme_bridge::UiTokens;
 
@@ -71,6 +71,7 @@ pub fn pill_button(
     } else {
         tokens.hover_bg
     };
+    let pressed_bg = tokens.active_bg;
 
     let (_, resp) = ui
         .row()
@@ -82,15 +83,22 @@ pub fn pill_button(
         .bg(bg)
         .border(1, border)
         .hover(|s| s.bg(hover_bg))
+        .active(|s| s.bg(pressed_bg))
         .children_with_response(|ui| {
             if let Some(ic) = icon {
                 ui.icon(ic).size(13).text_color(fg);
             }
+            // Keep font weight invariant across active/inactive states so toggling a chip never
+            // shifts sibling chip hit-boxes horizontally during rapid consecutive clicks.
             ui.text(label)
                 .text_size(12)
-                .text_color(fg)
-                .when(active, |t| t.font_medium());
+                .font_medium()
+                .text_color(fg);
         });
+
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
 
     resp
 }
@@ -188,7 +196,9 @@ pub fn choice_chips<T: Copy + PartialEq>(
     ui.flow().gap(6).children(|ui| {
         for (idx, &(value, label)) in options.iter().enumerate() {
             let active = *current == value;
-            let resp = ui.key(idx, |ui| pill_button(ui, label, None, active, tokens));
+            let resp = ui.key((idx, label), |ui| {
+                pill_button(ui, label, None, active, tokens)
+            });
             if resp.clicked() && !active {
                 *current = value;
                 changed = true;
@@ -295,4 +305,125 @@ pub fn vertical_hairline(ui: &mut Ui<'_>, tokens: &UiTokens) {
         .h(Sizing::FILL)
         .bg(tokens.border)
         .children(|_| {});
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{App, MotionEffect};
+    use cpui_test::{Harness, Role, Setup};
+    use lovely_config::{BackdropMode, resolve_theme};
+
+    struct BackdropChipTestApp {
+        backdrop: BackdropMode,
+        tokens: UiTokens,
+        change_count: usize,
+        icon_clicks: usize,
+    }
+
+    impl App for BackdropChipTestApp {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.set_theme(
+                self.tokens
+                    .to_cpui_theme()
+                    .with_motion_effect(MotionEffect::Feedback, false),
+            );
+            let opts: [(BackdropMode, &str); 4] = [
+                (BackdropMode::Mica, BackdropMode::Mica.label()),
+                (BackdropMode::MicaAlt, BackdropMode::MicaAlt.label()),
+                (BackdropMode::Acrylic, BackdropMode::Acrylic.label()),
+                (BackdropMode::None, BackdropMode::None.label()),
+            ];
+            ui.column()
+                .fill()
+                .p(16)
+                .gap(12)
+                .bg(self.tokens.elevated_bg)
+                .children(|ui| {
+                    if setting_row(ui, "背景材质", &self.tokens, |ui| {
+                        choice_chips(ui, &opts, &mut self.backdrop, &self.tokens)
+                    }) {
+                        self.change_count += 1;
+                        self.tokens = UiTokens::from_palette(&resolve_theme("mist-dusk"))
+                            .with_backdrop_material(self.backdrop);
+                        ui.request_repaint();
+                    }
+
+                    // Verify an icon-bearing pill_button passes clicks through its icon cleanly.
+                    if pill_button(ui, "刷新", Some(IconName::Refresh), false, &self.tokens)
+                        .clicked()
+                    {
+                        self.icon_clicks += 1;
+                    }
+                });
+        }
+    }
+
+    #[test]
+    fn choice_chips_handle_repeated_consecutive_clicks_without_geometry_jitter() {
+        let labels = ["Mica", "Mica Alt", "亚克力", "纯色"];
+        for motion in [false, true] {
+            let base = UiTokens::from_palette(&resolve_theme("mist-dusk"));
+            let app = BackdropChipTestApp {
+                backdrop: BackdropMode::Mica,
+                tokens: base.with_backdrop_material(BackdropMode::Mica),
+                change_count: 0,
+                icon_clicks: 0,
+            };
+            let setup = Setup::new()
+                .size(640, 220)
+                .theme(app.tokens.to_cpui_theme())
+                .motion(motion);
+            let mut h = Harness::with(setup, app);
+            h.frame();
+
+            let initial_rects: Vec<Rect> = labels
+                .iter()
+                .map(|&l| h.get(Role::Label, l).rect())
+                .collect();
+            for (label, r) in labels.iter().zip(&initial_rects) {
+                assert!(
+                    r.w > 12.0 && r.h > 8.0,
+                    "chip label '{label}' rect must be non-zero: {r:?}"
+                );
+            }
+
+            let sequence = [
+                (BackdropMode::MicaAlt, "Mica Alt"),
+                (BackdropMode::Acrylic, "亚克力"),
+                (BackdropMode::None, "纯色"),
+                (BackdropMode::Mica, "Mica"),
+                (BackdropMode::Acrylic, "亚克力"),
+                (BackdropMode::MicaAlt, "Mica Alt"),
+            ];
+
+            for (step, &(expected, label)) in sequence.iter().enumerate() {
+                let target = h.get(Role::Label, label);
+                h.click_at(target.center());
+                assert_eq!(
+                    h.app.backdrop, expected,
+                    "motion={motion} step={step}: clicking {label} must switch backdrop"
+                );
+                assert_eq!(h.app.change_count, step + 1);
+
+                // Verify chip label geometry stayed 100% invariant across active/inactive flips.
+                for (&chip_label, before) in labels.iter().zip(&initial_rects) {
+                    let after = h.get(Role::Label, chip_label).rect();
+                    assert!(
+                        (before.x - after.x).abs() < 0.01 && (before.w - after.w).abs() < 0.01,
+                        "motion={motion} step={step} chip='{chip_label}' shifted: {before:?} -> {after:?}"
+                    );
+                }
+            }
+
+            // Clicking the leading icon side of an icon-bearing pill_button must also fire.
+            let refresh_label = h.get(Role::Label, "刷新");
+            let icon_point = (refresh_label.rect().x - 8.0, refresh_label.center().1);
+            h.click_at(icon_point);
+            assert_eq!(
+                h.app.icon_clicks, 1,
+                "motion={motion}: clicking icon area of pill_button must trigger click"
+            );
+        }
+    }
 }

@@ -1335,8 +1335,8 @@ fn snap_edge_to_pixel(v: f32, scale: f32) -> f32 {
 }
 
 /// Draw crisp, pixel-snapped native vector geometry for Powerline dividers/pill caps
-/// (`U+E0B0..=U+E0BF`) and the core Git branch prompt symbol (`U+E0A0`), returning `true`
-/// if handled.
+/// (`U+E0B0..=U+E0BF`) and core Nerd Font prompt icons (`U+E0A0` Git branch, `U+F07B`/`U+F07C`
+/// folder, `U+F017` clock), returning `true` if handled.
 ///
 /// Snaps cell edges using the same half-up physical pixel rounding as [`Frame::rect`] and
 /// extends solid edge-joining glyphs by `0.5px` into the adjacent segment so colored
@@ -1348,7 +1348,10 @@ pub fn paint_powerline_or_prompt_glyph(
     fg_color: Color,
     clip: Rect,
 ) -> bool {
-    if !matches!(ch, '\u{E0A0}' | '\u{E0B0}'..='\u{E0BF}') {
+    if !matches!(
+        ch,
+        '\u{E0A0}' | '\u{E0B0}'..='\u{E0BF}' | '\u{F017}' | '\u{F07B}' | '\u{F07C}'
+    ) {
         return false;
     }
     if cell_rect.w <= 0.0 || cell_rect.h <= 0.0 {
@@ -1561,6 +1564,93 @@ pub fn paint_powerline_or_prompt_glyph(
                     cell_clip,
                 );
             }
+        }
+        //  Minimalist closed folder icon (top-left tab + clean rounded body).
+        '\u{F07B}' => {
+            let icon_w = (w * 0.13).clamp(1.0, 1.7);
+            let icon_style = StrokeStyle::new(icon_w)
+                .cap(LineCap::Round)
+                .join(LineJoin::Round);
+            let pad_x = (icon_w * 0.55).max(w * 0.06);
+            let lx = x0 + pad_x;
+            let rx = (x1 - pad_x).max(lx + 3.0);
+            let fw = rx - lx;
+            let fh = (fw * 0.88).min(h * 0.52).max(3.0);
+            let ty = cy - fh * 0.46;
+            let by = ty + fh;
+            let tab_w = fw * 0.40;
+            let tab_slope = (fw * 0.14).clamp(0.7, 2.0);
+            let tab_y = ty + (fh * 0.24).clamp(1.1, 2.8);
+
+            path.move_to(lx, by)
+                .line_to(lx, ty)
+                .line_to(lx + tab_w, ty)
+                .line_to(lx + tab_w + tab_slope, tab_y)
+                .line_to(rx, tab_y)
+                .line_to(rx, by)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color.alpha(0.20), cell_clip);
+            frame.stroke_path(&path, icon_style, fg_color, cell_clip);
+        }
+        //  Minimalist open folder icon (back tab spine + open slanted front flap).
+        '\u{F07C}' => {
+            let icon_w = (w * 0.13).clamp(1.0, 1.7);
+            let icon_style = StrokeStyle::new(icon_w)
+                .cap(LineCap::Round)
+                .join(LineJoin::Round);
+            let pad_x = (icon_w * 0.55).max(w * 0.05);
+            let lx = x0 + pad_x;
+            let rx = (x1 - pad_x).max(lx + 3.0);
+            let fw = rx - lx;
+            let fh = (fw * 0.90).min(h * 0.54).max(3.0);
+            let ty = cy - fh * 0.46;
+            let by = ty + fh;
+            let tab_w = fw * 0.38;
+            let tab_slope = (fw * 0.14).clamp(0.7, 2.0);
+            let tab_y = ty + (fh * 0.24).clamp(1.1, 2.6);
+            let flap_y = ty + fh * 0.44;
+            let back_rx = rx - fw * 0.10;
+            let flap_lx = lx + fw * 0.16;
+            let flap_rx = rx - fw * 0.14;
+
+            // Subtle fill inside the open front flap for instant visual clarity at small sizes.
+            let mut flap = Path::new();
+            flap.move_to(lx, by)
+                .line_to(flap_lx, flap_y)
+                .line_to(rx, flap_y)
+                .line_to(flap_rx, by)
+                .close();
+            frame.fill_path(&flap, FillRule::NonZero, fg_color.alpha(0.22), cell_clip);
+
+            // Crisp back folder spine + tab, plus open front flap outline.
+            path.move_to(lx, by)
+                .line_to(lx, ty)
+                .line_to(lx + tab_w, ty)
+                .line_to(lx + tab_w + tab_slope, tab_y)
+                .line_to(back_rx, tab_y)
+                .line_to(back_rx, flap_y)
+                .move_to(lx, by)
+                .line_to(flap_lx, flap_y)
+                .line_to(rx, flap_y)
+                .line_to(flap_rx, by)
+                .close();
+            frame.stroke_path(&path, icon_style, fg_color, cell_clip);
+        }
+        //  Minimalist vector clock icon (circle ring + minute/hour hands).
+        '\u{F017}' => {
+            let cx = (x0 + x1) * 0.5;
+            let clock_w = (w * 0.13).clamp(1.0, 1.8);
+            let clock_style = StrokeStyle::new(clock_w)
+                .cap(LineCap::Round)
+                .join(LineJoin::Round);
+            let r = ((w - clock_w) * 0.44).min((h - clock_w) * 0.28).max(2.0);
+
+            path.arc((cx, cy), r, 0.0, std::f32::consts::TAU)
+                .close()
+                .move_to(cx, cy - r * 0.58)
+                .line_to(cx, cy)
+                .line_to(cx + r * 0.44, cy + r * 0.24);
+            frame.stroke_path(&path, clock_style, fg_color, cell_clip);
         }
         _ => return false,
     }

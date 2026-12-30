@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use cpui::{Color, Font, FontKind, FontSet, FontSpec, Theme, Ui};
-use lovely_config::{AppConfig, AppearanceConfig, ColorRgb, ColorRgba, ThemePalette};
+use lovely_config::{AppConfig, AppearanceConfig, BackdropMode, ColorRgb, ColorRgba, ThemePalette};
 
 /// Common monospace font suggestions displayed as quick presets alongside full system fonts.
 pub const BUILTIN_MONO_FAMILIES: &[&str] = &[
@@ -75,6 +75,17 @@ pub fn rgb_alpha_to_cpui(c: ColorRgb, alpha: f32) -> Color {
 /// Override the opacity channel of a `cpui::Color`.
 pub fn with_alpha(c: Color, alpha: f32) -> Color {
     c.alpha(alpha.clamp(0.0, 1.0))
+}
+
+/// Linearly blend RGB channels of `base` toward `target` by `t`, preserving `base.a`.
+fn mix_rgb(base: Color, target: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color {
+        r: base.r + (target.r - base.r) * t,
+        g: base.g + (target.g - base.g) * t,
+        b: base.b + (target.b - base.b) * t,
+        a: base.a,
+    }
 }
 
 /// Resolved design tokens used across all LovelyShell CPUI views.
@@ -176,10 +187,99 @@ impl UiTokens {
         }
     }
 
-    /// Derive visual tokens from `AppConfig`.
+    /// Derive visual tokens from `AppConfig`, including active Win11 backdrop material styling.
     pub fn from_config(config: &AppConfig) -> Self {
         let palette = config.theme();
-        Self::from_palette(&palette)
+        Self::from_palette(&palette).with_backdrop_material(config.appearance.backdrop)
+    }
+
+    /// Apply Win11 backdrop material styling (`Mica` / `Mica Alt` / `亚克力` / `纯色`) to chrome
+    /// and panel surfaces so all 4 materials have refined, unmistakable visual distinction in
+    /// both dark and light themes alongside native Win11 DWM compositing.
+    pub fn with_backdrop_material(&self, backdrop: BackdropMode) -> Self {
+        match backdrop {
+            BackdropMode::None => *self,
+            BackdropMode::Mica => {
+                // Subtle Win11 Mica ambient tint: gentle accent infusion on chrome & panels while
+                // keeping the terminal surface and typography crisp and low-saturation.
+                Self {
+                    chrome_bg: mix_rgb(self.chrome_bg, self.accent, 0.06),
+                    panel_bg: mix_rgb(self.panel_bg, self.accent, 0.04),
+                    elevated_bg: mix_rgb(
+                        self.elevated_bg,
+                        self.accent,
+                        if self.is_dark { 0.03 } else { 0.02 },
+                    ),
+                    ..*self
+                }
+            }
+            BackdropMode::MicaAlt => {
+                // Deeper Win11 tabbed Mica Alt framing: visibly recessed/cooler chrome & panels
+                // creating crisp Win11 tabbed-header depth against the terminal surface.
+                if self.is_dark {
+                    let deep_ink = Color::hex(0x03050A);
+                    let deep_accent = mix_rgb(self.accent, deep_ink, 0.72);
+                    let chrome_bg =
+                        mix_rgb(mix_rgb(self.chrome_bg, deep_ink, 0.55), deep_accent, 0.06);
+                    let panel_bg =
+                        mix_rgb(mix_rgb(self.panel_bg, deep_ink, 0.36), deep_accent, 0.05);
+                    let elevated_bg = mix_rgb(self.elevated_bg, deep_ink, 0.16);
+                    Self {
+                        chrome_bg,
+                        panel_bg,
+                        elevated_bg,
+                        ..*self
+                    }
+                } else {
+                    let chrome_bg =
+                        mix_rgb(mix_rgb(self.chrome_bg, self.border, 0.10), self.accent, 0.08);
+                    let panel_bg =
+                        mix_rgb(mix_rgb(self.panel_bg, self.border, 0.07), self.accent, 0.05);
+                    let elevated_bg = mix_rgb(self.elevated_bg, self.chrome_bg, 0.12);
+                    Self {
+                        chrome_bg,
+                        panel_bg,
+                        elevated_bg,
+                        ..*self
+                    }
+                }
+            }
+            BackdropMode::Acrylic => {
+                // Luminous frosted Win11 Acrylic feel: airier lifted chrome & panels with a
+                // crisp frosted specular hairline border.
+                let white = Color::hex(0xFFFFFF);
+                if self.is_dark {
+                    let chrome_bg =
+                        mix_rgb(mix_rgb(self.chrome_bg, white, 0.09), self.accent, 0.05);
+                    let panel_bg =
+                        mix_rgb(mix_rgb(self.panel_bg, white, 0.07), self.accent, 0.04);
+                    let elevated_bg =
+                        mix_rgb(mix_rgb(self.elevated_bg, white, 0.06), self.accent, 0.03);
+                    let border = mix_rgb(self.border, white, 0.25)
+                        .alpha((self.border.a + 0.07).clamp(0.0, 0.28));
+                    Self {
+                        chrome_bg,
+                        panel_bg,
+                        elevated_bg,
+                        border,
+                        ..*self
+                    }
+                } else {
+                    let chrome_bg = mix_rgb(self.chrome_bg, white, 0.52);
+                    let panel_bg = mix_rgb(self.panel_bg, white, 0.44);
+                    let elevated_bg = mix_rgb(self.elevated_bg, white, 0.30);
+                    let border = mix_rgb(self.border, self.accent, 0.22)
+                        .alpha((self.border.a + 0.04).clamp(0.0, 0.24));
+                    Self {
+                        chrome_bg,
+                        panel_bg,
+                        elevated_bg,
+                        border,
+                        ..*self
+                    }
+                }
+            }
+        }
     }
 
     /// Return translucent Win11 frosted surface tokens for full-window wallpaper mode while
@@ -421,6 +521,100 @@ mod tests {
         assert!(light.chrome_bg.a < 0.88 && light.chrome_bg.a > 0.75);
         assert!(light.surface_bg.a < 0.70 && light.surface_bg.a > 0.55);
         assert!(light.elevated_bg.a > 0.90);
+    }
+
+    fn srgb_channel_to_linear(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(c: Color) -> f32 {
+        0.2126 * srgb_channel_to_linear(c.r)
+            + 0.7152 * srgb_channel_to_linear(c.g)
+            + 0.0722 * srgb_channel_to_linear(c.b)
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        let l1 = relative_luminance(a);
+        let l2 = relative_luminance(b);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn rgb_distance_255(a: Color, b: Color) -> f32 {
+        let dr = (a.r - b.r) * 255.0;
+        let dg = (a.g - b.g) * 255.0;
+        let db = (a.b - b.b) * 255.0;
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
+    #[test]
+    fn backdrop_materials_produce_distinct_chrome_with_high_contrast() {
+        for theme_id in ["mist-dusk", "mist-frost"] {
+            let base = UiTokens::from_palette(&resolve_theme(theme_id));
+            let none = base.with_backdrop_material(BackdropMode::None);
+            assert_eq!(none, base, "BackdropMode::None must preserve base tokens");
+
+            let variants: Vec<(BackdropMode, UiTokens)> = BackdropMode::ALL
+                .iter()
+                .map(|&mode| (mode, base.with_backdrop_material(mode)))
+                .collect();
+
+            for &(mode, tokens) in &variants {
+                // Surface & primary typography remain untouched and opaque.
+                assert_eq!(tokens.surface_bg, base.surface_bg);
+                assert_eq!(tokens.terminal_bg, base.terminal_bg);
+                assert_eq!(tokens.fg_primary, base.fg_primary);
+                assert!((tokens.chrome_bg.a - base.chrome_bg.a).abs() < f32::EPSILON);
+                assert!((tokens.panel_bg.a - base.panel_bg.a).abs() < f32::EPSILON);
+
+                // WCAG AAA contrast (>= 7.0) on chrome_bg and panel_bg for primary text.
+                let chrome_cr = contrast_ratio(tokens.fg_primary, tokens.chrome_bg);
+                let panel_cr = contrast_ratio(tokens.fg_primary, tokens.panel_bg);
+                assert!(
+                    chrome_cr >= 7.0,
+                    "{theme_id} {mode:?} chrome contrast too low: {chrome_cr:.2}"
+                );
+                assert!(
+                    panel_cr >= 7.0,
+                    "{theme_id} {mode:?} panel contrast too low: {panel_cr:.2}"
+                );
+            }
+
+            // Every pair of BackdropMode variants must have clearly distinguishable chrome_bg.
+            for i in 0..variants.len() {
+                for j in (i + 1)..variants.len() {
+                    let (m1, t1) = variants[i];
+                    let (m2, t2) = variants[j];
+                    let dist = rgb_distance_255(t1.chrome_bg, t2.chrome_bg);
+                    assert!(
+                        dist >= 10.0,
+                        "{theme_id}: {m1:?} vs {m2:?} chrome_bg too close (dist={dist:.2})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_config_applies_configured_backdrop_material() {
+        let mut cfg = AppConfig::default();
+        cfg.appearance.theme_id = "mist-dusk".into();
+        cfg.appearance.backdrop = BackdropMode::None;
+        let none_tokens = UiTokens::from_config(&cfg);
+
+        cfg.appearance.backdrop = BackdropMode::Acrylic;
+        let acrylic_tokens = UiTokens::from_config(&cfg);
+
+        assert_ne!(none_tokens.chrome_bg, acrylic_tokens.chrome_bg);
+        assert_eq!(
+            acrylic_tokens,
+            UiTokens::from_palette(&cfg.theme()).with_backdrop_material(BackdropMode::Acrylic)
+        );
     }
 
     #[test]

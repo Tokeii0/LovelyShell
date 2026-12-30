@@ -1,6 +1,22 @@
-//! Complete xterm / VT220 key, paste, focus, and SGR 1006 / X10 mouse byte encoding.
+//! Complete xterm / VT220 / Kitty keyboard (`CSI u`), `APP_KEYPAD`, paste, focus, and
+//! SGR 1006 / X10 mouse byte encoding.
 
 use crate::snapshot::TermModeFlags;
+
+/// Numpad key variants for `APP_KEYPAD` (`DECKPAM` / `DECKPNM`) and Kitty keypad encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeypadKey {
+    /// Numpad digit `0..=9`.
+    Digit(u8),
+    Decimal,
+    Enter,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Equal,
+    Comma,
+}
 
 /// Logical key input forwarded from CPUI to the terminal PTY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,6 +37,8 @@ pub enum TermKey {
     Backspace,
     Tab,
     Escape,
+    /// Numeric / application keypad key.
+    Keypad(KeypadKey),
     /// Printable or control-target Unicode character.
     Char(char),
 }
@@ -45,7 +63,7 @@ impl InputModifiers {
         !self.shift && !self.ctrl && !self.alt
     }
 
-    /// Standard xterm CSI modifier parameter `m` (`1` when unmodified, `2..=8` when modified).
+    /// Standard xterm / Kitty CSI modifier parameter `m` (`1` when unmodified, `2..=8` when modified).
     #[inline]
     pub const fn xterm_param(self) -> u8 {
         1 + if self.shift { 1 } else { 0 }
@@ -54,9 +72,12 @@ impl InputModifiers {
     }
 }
 
-/// Encode a key press into VT / xterm byte sequences for ConPTY stdin.
+/// Encode a key press into VT / xterm / Kitty (`CSI u`) byte sequences for ConPTY stdin.
 pub fn encode_key(key: TermKey, mods: InputModifiers, mode: TermModeFlags) -> Option<Vec<u8>> {
     let m = mods.xterm_param();
+    let kitty_disambiguate =
+        mode.kitty_disambiguate_esc_codes || mode.kitty_report_all_keys_as_esc;
+    let kitty_all = mode.kitty_report_all_keys_as_esc;
 
     match key {
         TermKey::Up | TermKey::Down | TermKey::Right | TermKey::Left | TermKey::Home | TermKey::End => {
@@ -91,8 +112,11 @@ pub fn encode_key(key: TermKey, mods: InputModifiers, mode: TermModeFlags) -> Op
                 Some(format!("\x1b[{code}~").into_bytes())
             }
         }
-        TermKey::F(n) => encode_function_key(n, m),
+        TermKey::F(n) => encode_function_key(n, m, kitty_disambiguate),
         TermKey::Enter => {
+            if kitty_all || (kitty_disambiguate && m > 1) {
+                return Some(encode_kitty_csi_u(13, None, m, None));
+            }
             let mut out = Vec::with_capacity(3);
             if mods.alt {
                 out.push(0x1B);
@@ -104,6 +128,9 @@ pub fn encode_key(key: TermKey, mods: InputModifiers, mode: TermModeFlags) -> Op
             Some(out)
         }
         TermKey::Backspace => {
+            if kitty_all || (kitty_disambiguate && m > 1) {
+                return Some(encode_kitty_csi_u(127, None, m, None));
+            }
             let byte = if mods.ctrl { 0x08 } else { 0x7F };
             if mods.alt {
                 Some(vec![0x1B, byte])
@@ -112,6 +139,9 @@ pub fn encode_key(key: TermKey, mods: InputModifiers, mode: TermModeFlags) -> Op
             }
         }
         TermKey::Tab => {
+            if kitty_all || (kitty_disambiguate && m > 1) {
+                return Some(encode_kitty_csi_u(9, None, m, None));
+            }
             if mods.shift {
                 Some(b"\x1b[Z".to_vec())
             } else if mods.alt {
@@ -121,18 +151,56 @@ pub fn encode_key(key: TermKey, mods: InputModifiers, mode: TermModeFlags) -> Op
             }
         }
         TermKey::Escape => {
+            if kitty_disambiguate {
+                return Some(encode_kitty_csi_u(27, None, m, None));
+            }
             if mods.alt {
                 Some(vec![0x1B, 0x1B])
             } else {
                 Some(vec![0x1B])
             }
         }
-        TermKey::Char(ch) => encode_char(ch, mods),
+        TermKey::Keypad(kp) => encode_keypad_key(kp, mods, mode),
+        TermKey::Char(ch) => encode_char(ch, mods, mode),
     }
 }
 
-fn encode_function_key(n: u8, m: u8) -> Option<Vec<u8>> {
+fn encode_kitty_csi_u(
+    base_cp: u32,
+    shifted_cp: Option<u32>,
+    m: u8,
+    associated_text_cp: Option<u32>,
+) -> Vec<u8> {
+    let mut out = String::with_capacity(20);
+    out.push_str("\x1b[");
+    out.push_str(&base_cp.to_string());
+    if let Some(sh) = shifted_cp {
+        out.push(':');
+        out.push_str(&sh.to_string());
+    }
+    if let Some(text_cp) = associated_text_cp {
+        out.push(';');
+        out.push_str(&m.to_string());
+        out.push(';');
+        out.push_str(&text_cp.to_string());
+    } else if m > 1 {
+        out.push(';');
+        out.push_str(&m.to_string());
+    }
+    out.push('u');
+    out.into_bytes()
+}
+
+fn encode_function_key(n: u8, m: u8, kitty_disambiguate: bool) -> Option<Vec<u8>> {
     match n {
+        // Under Kitty keyboard protocol, F3 uses `13~` to avoid colliding with CPR (`CSI row;col R`).
+        3 if kitty_disambiguate => {
+            if m > 1 {
+                Some(format!("\x1b[13;{m}~").into_bytes())
+            } else {
+                Some(b"\x1b[13~".to_vec())
+            }
+        }
         1..=4 => {
             let suffix = match n {
                 1 => 'P',
@@ -170,7 +238,97 @@ fn encode_function_key(n: u8, m: u8) -> Option<Vec<u8>> {
     }
 }
 
-fn encode_char(ch: char, mods: InputModifiers) -> Option<Vec<u8>> {
+fn encode_keypad_key(kp: KeypadKey, mods: InputModifiers, mode: TermModeFlags) -> Option<Vec<u8>> {
+    let m = mods.xterm_param();
+    let kitty_disambiguate =
+        mode.kitty_disambiguate_esc_codes || mode.kitty_report_all_keys_as_esc;
+
+    // Kitty functional keypad codepoints (PUA 57399..=57416).
+    let (kitty_cp, app_suffix, plain_char): (u32, char, Option<char>) = match kp {
+        KeypadKey::Digit(d @ 0..=9) => (
+            57399 + u32::from(d),
+            (b'p' + d) as char,
+            Some((b'0' + d) as char),
+        ),
+        KeypadKey::Digit(_) => return None,
+        KeypadKey::Decimal => (57409, 'n', Some('.')),
+        KeypadKey::Divide => (57410, 'o', Some('/')),
+        KeypadKey::Multiply => (57411, 'j', Some('*')),
+        KeypadKey::Subtract => (57412, 'm', Some('-')),
+        KeypadKey::Add => (57413, 'k', Some('+')),
+        KeypadKey::Enter => (57414, 'M', None),
+        KeypadKey::Equal => (57415, 'X', Some('=')),
+        KeypadKey::Comma => (57416, 'l', Some(',')),
+    };
+
+    if mode.kitty_report_all_keys_as_esc || (kitty_disambiguate && m > 1) {
+        let assoc = if mode.kitty_report_associated_text && !mods.ctrl && !mods.alt {
+            plain_char.map(|c| c as u32)
+        } else {
+            None
+        };
+        return Some(encode_kitty_csi_u(kitty_cp, None, m, assoc));
+    }
+
+    if mode.app_keypad {
+        if m > 1 {
+            return Some(format!("\x1b[1;{m}{app_suffix}").into_bytes());
+        }
+        return Some(format!("\x1bO{app_suffix}").into_bytes());
+    }
+
+    match plain_char {
+        Some(ch) => encode_char(ch, mods, mode),
+        None => encode_key(TermKey::Enter, mods, mode),
+    }
+}
+
+fn encode_char(ch: char, mods: InputModifiers, mode: TermModeFlags) -> Option<Vec<u8>> {
+    let kitty_disambiguate =
+        mode.kitty_disambiguate_esc_codes || mode.kitty_report_all_keys_as_esc;
+    let kitty_all = mode.kitty_report_all_keys_as_esc;
+
+    // Windows AltGr fallback: Ctrl+Alt with non-ASCII composed printable text passes through directly.
+    if mods.ctrl && mods.alt && !ch.is_ascii() {
+        let mut buf = [0u8; 4];
+        return Some(ch.encode_utf8(&mut buf).as_bytes().to_vec());
+    }
+
+    let should_use_kitty = kitty_all
+        || (kitty_disambiguate
+            && (mods.ctrl || mods.alt || (ch == ' ' && mods.shift)));
+
+    if should_use_kitty {
+        let m = mods.xterm_param();
+        let (base_ch, shifted_ch) = if ch.is_ascii_uppercase() {
+            (ch.to_ascii_lowercase(), Some(ch))
+        } else if ch.is_ascii_lowercase() && mods.shift {
+            (ch, Some(ch.to_ascii_uppercase()))
+        } else {
+            (ch, None)
+        };
+        let alt_key_cp = if mode.kitty_report_alternate_keys && mods.shift {
+            shifted_ch.map(|c| c as u32)
+        } else {
+            None
+        };
+        let assoc_text_cp = if mode.kitty_report_associated_text
+            && !mods.ctrl
+            && !mods.alt
+            && !ch.is_control()
+        {
+            Some(shifted_ch.unwrap_or(ch) as u32)
+        } else {
+            None
+        };
+        return Some(encode_kitty_csi_u(
+            base_ch as u32,
+            alt_key_cp,
+            m,
+            assoc_text_cp,
+        ));
+    }
+
     if mods.ctrl {
         let ctrl_byte = match ch {
             'a'..='z' => Some((ch as u8) - b'a' + 1),
@@ -190,11 +348,6 @@ fn encode_char(ch: char, mods: InputModifiers) -> Option<Vec<u8>> {
             } else {
                 Some(vec![b])
             };
-        }
-        // Windows AltGr fallback: Ctrl+Alt with non-ASCII / composed printable text.
-        if mods.alt {
-            let mut buf = [0u8; 4];
-            return Some(ch.encode_utf8(&mut buf).as_bytes().to_vec());
         }
         return None;
     }

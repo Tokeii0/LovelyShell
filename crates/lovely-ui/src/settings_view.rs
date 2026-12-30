@@ -1327,6 +1327,22 @@ fn render_terminal_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTo
     ) {
         changed = true;
     }
+    if toggle_row(
+        ui,
+        "全屏 TUI 穿透单 Ctrl 快捷键",
+        &mut state.draft.terminal.tui_passthrough_shortcuts,
+        tokens,
+    ) {
+        changed = true;
+    }
+    if toggle_row(
+        ui,
+        "全屏 TUI 自动增强壁纸对比度",
+        &mut state.draft.terminal.tui_enhance_contrast,
+        tokens,
+    ) {
+        changed = true;
+    }
 
     changed
 }
@@ -2231,12 +2247,12 @@ fn render_desktop_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTok
     let dt_busy = state.default_terminal.busy;
     let dt_registered = state.default_terminal.sparse_package_registered;
     let dt_default = state.default_terminal.is_active_default;
-    let dt_winx = state.default_terminal.winx_replaced;
+    let dt_ctx_menu = state.default_terminal.context_menu_registered;
     let dt_feedback = state.default_terminal.feedback.clone();
     let dt_feedback_err = state.default_terminal.feedback_is_error;
 
     setting_row(ui, "系统列表", tokens, |ui| {
-        ui.row().gap(8).items_center().children(|ui| {
+        ui.row().gap(6).items_center().children(|ui| {
             ui.text(if dt_registered { "已注册" } else { "未注册" })
                 .text_size(12)
                 .text_color(if dt_registered {
@@ -2281,6 +2297,18 @@ fn render_desktop_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTok
                 state.pending_default_terminal_action =
                     Some(DefaultTerminalAction::OpenWindowsSettings);
             }
+            if ui
+                .button("执行别名")
+                .icon(IconName::ExternalLink)
+                .ghost()
+                .small()
+                .disabled(dt_busy)
+                .clicked()
+                && !dt_busy
+            {
+                state.pending_default_terminal_action =
+                    Some(DefaultTerminalAction::OpenExecutionAliasesSettings);
+            }
         });
     });
 
@@ -2321,19 +2349,19 @@ fn render_desktop_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTok
         });
     });
 
-    setting_row(ui, "Win+X 菜单", tokens, |ui| {
+    setting_row(ui, "右键菜单", tokens, |ui| {
         ui.row().gap(8).items_center().children(|ui| {
-            ui.text(if dt_winx { "已替换" } else { "系统默认" })
+            ui.text(if dt_ctx_menu { "已添加" } else { "未添加" })
                 .text_size(12)
-                .text_color(if dt_winx {
+                .text_color(if dt_ctx_menu {
                     tokens.success
                 } else {
                     tokens.fg_muted
                 });
-            if dt_winx {
+            if dt_ctx_menu {
                 if ui
-                    .button("恢复默认")
-                    .icon(IconName::RotateCcw)
+                    .button("移除")
+                    .icon(IconName::Trash)
                     .outline()
                     .small()
                     .disabled(dt_busy)
@@ -2341,11 +2369,11 @@ fn render_desktop_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTok
                     && !dt_busy
                 {
                     state.pending_default_terminal_action =
-                        Some(DefaultTerminalAction::RestoreWinXMenu);
+                        Some(DefaultTerminalAction::UnregisterContextMenu);
                 }
             } else if ui
-                .button("替换菜单")
-                .icon(IconName::Menu)
+                .button("添加到右键")
+                .icon(IconName::Plus)
                 .outline()
                 .small()
                 .disabled(dt_busy)
@@ -2353,7 +2381,7 @@ fn render_desktop_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTok
                 && !dt_busy
             {
                 state.pending_default_terminal_action =
-                    Some(DefaultTerminalAction::ReplaceWinXMenu);
+                    Some(DefaultTerminalAction::RegisterContextMenu);
             }
         });
     });

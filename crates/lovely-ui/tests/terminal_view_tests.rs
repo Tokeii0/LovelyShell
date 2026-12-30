@@ -17,7 +17,8 @@ use lovely_ui::split_view::{
 };
 use lovely_ui::terminal_view::{
     PanePaintJob, TerminalViewState, WallpaperBackdrop, compute_scrollbar_geometry,
-    compute_wheel_lines_down, paint_terminal_pane, render_terminal_pane_slot,
+    compute_wheel_lines_down, detect_osc8_link_at, paint_terminal_pane,
+    render_terminal_pane_slot,
 };
 use lovely_ui::theme_bridge::{UiTokens, apply_runtime_fonts, build_font_set};
 
@@ -47,7 +48,7 @@ struct SinglePaneApp {
     session: TerminalSession,
     state: TerminalViewState,
     tokens: UiTokens,
-    palette: ThemePalette,
+    palette: Arc<ThemePalette>,
     paint_job: Option<PanePaintJob>,
     actions: Vec<TerminalPaneAction>,
     input_blocked: bool,
@@ -102,14 +103,14 @@ impl App for SinglePaneApp {
 #[test]
 fn cpui_test_single_terminal_pane_renders_truecolor_cjk_box_osc133_highlight_search() {
     let cfg = AppConfig::default();
-    let palette = cfg.theme();
+    let palette = Arc::new(cfg.theme());
     let tokens = UiTokens::from_palette(&palette);
 
     let pane_id = PaneId::new();
     let opts = SessionOptions {
         log_highlights: default_log_highlight_rules(),
         log_highlight_enabled: true,
-        theme: palette.clone(),
+        theme: (*palette).clone(),
         ..SessionOptions::default()
     };
     let session = TerminalSession::new_headless_with_options(pane_id, 90, 24, opts, None);
@@ -213,7 +214,7 @@ struct SplitTreeApp {
     sessions: HashMap<PaneId, TerminalSession>,
     view_states: HashMap<PaneId, TerminalViewState>,
     tokens: UiTokens,
-    palette: ThemePalette,
+    palette: Arc<ThemePalette>,
     paint_jobs: HashMap<u32, PanePaintJob>,
     split_actions: Vec<SplitViewAction>,
     wallpaper: Option<WallpaperBackdrop>,
@@ -288,7 +289,7 @@ impl App for SplitTreeApp {
 #[test]
 fn cpui_test_recursive_split_layout_and_splitter_drag() {
     let cfg = AppConfig::default();
-    let palette = cfg.theme();
+    let palette = Arc::new(cfg.theme());
     let tokens = UiTokens::from_palette(&palette);
 
     let p1 = PaneId::new();
@@ -373,7 +374,7 @@ fn cpui_test_recursive_split_layout_and_splitter_drag() {
 
 #[test]
 fn cpui_test_gutter_click_ctrl_click_link_sgr_mouse_and_light_theme() {
-    let palette = lovely_config::resolve_theme("mist-frost");
+    let palette = Arc::new(lovely_config::resolve_theme("mist-frost"));
     let tokens = UiTokens::from_palette(&palette);
     let pane_id = PaneId::new();
     let session = TerminalSession::new_headless(80, 20);
@@ -518,7 +519,7 @@ fn pixel_rgb(pixels: &[u32], width: usize, x: usize, y: usize) -> (u8, u8, u8) {
 #[test]
 fn cpui_test_live_runtime_font_swap_syncs_terminal_view_state() {
     let cfg = AppConfig::default();
-    let palette = cfg.theme();
+    let palette = Arc::new(cfg.theme());
     let tokens = UiTokens::from_palette(&palette);
 
     let pane_id = PaneId::new();
@@ -584,7 +585,7 @@ fn cpui_test_live_runtime_font_swap_syncs_terminal_view_state() {
 #[test]
 fn cpui_test_wallpaper_backdrop_seamless_across_split_panes_and_preserves_ansi_bg_and_gutter() {
     let cfg = AppConfig::default();
-    let palette = cfg.theme();
+    let palette = Arc::new(cfg.theme());
     let tokens = UiTokens::from_palette(&palette).with_window_wallpaper();
 
     let p1 = PaneId::new();
@@ -786,7 +787,7 @@ fn count_matching_pixels(
 #[test]
 fn cpui_test_native_vector_powerline_and_git_branch_glyphs_across_dpi_scales() {
     let cfg = AppConfig::default();
-    let palette = cfg.theme();
+    let palette = Arc::new(cfg.theme());
     let tokens = UiTokens::from_palette(&palette);
     let bg_rgb = (
         palette.terminal_bg.r,
@@ -949,7 +950,7 @@ fn cpui_test_native_vector_powerline_and_git_branch_glyphs_across_dpi_scales() {
 #[test]
 fn cpui_test_native_vector_folder_and_clock_prompt_glyphs_across_dpi_scales() {
     let cfg = AppConfig::default();
-    let palette = cfg.theme();
+    let palette = Arc::new(cfg.theme());
     let tokens = UiTokens::from_palette(&palette);
     let bg_rgb = (
         palette.terminal_bg.r,
@@ -1062,7 +1063,7 @@ fn cpui_test_native_vector_folder_and_clock_prompt_glyphs_across_dpi_scales() {
 #[test]
 fn cpui_test_scrollbar_drag_track_click_zero_lag_wheel_and_snapshot_cache() {
     let cfg = AppConfig::default();
-    let palette = cfg.theme();
+    let palette = Arc::new(cfg.theme());
     let tokens = UiTokens::from_palette(&palette);
 
     let pane_id = PaneId::new();
@@ -1212,5 +1213,184 @@ fn cpui_test_scrollbar_drag_track_click_zero_lag_wheel_and_snapshot_cache() {
     assert_ne!(
         px_a, px_b,
         "1-pass opaque pre-tinted wallpaper fast-path must blit gradient cleanly"
+    );
+}
+
+#[test]
+fn cpui_test_tui_box_block_braille_undercurl_osc8_and_alt_mouse() {
+    let cfg = AppConfig::default();
+    let palette = Arc::new(cfg.theme());
+    let tokens = UiTokens::from_palette(&palette);
+    let pane_id = PaneId::new();
+    let session = TerminalSession::new_headless_with_options(
+        pane_id,
+        80,
+        24,
+        SessionOptions {
+            theme: (*palette).clone(),
+            ..SessionOptions::default()
+        },
+        None,
+    );
+
+    // Row 0..2: seamless rounded & double boxes (`line_height = 1.28`)
+    // Row 3: Block Elements (`▁▂▃▄▅▆▇█` + shades `░▒▓` + quadrants `▖▗▘▙`)
+    // Row 4: Braille Patterns (`⠀⠁⠃⠇⠏⠟⠿⡿⣿`)
+    // Row 5: Red UNDERCURL (`4:3`)
+    // Row 6: Amber DOTTED (`4:4`)
+    // Row 7: Blue DASHED (`4:5`)
+    // Row 8: OSC 8 safe link (`https://github.com/Tokeii0/LovelyShell`) + unsafe (`javascript:alert(1)`)
+    let stream = concat!(
+        "╭────╮ ╔════╗\r\n",
+        "│ OK │ ║ 2X ║\r\n",
+        "╰────╯ ╚════╝\r\n",
+        "▁▂▃▄▅▆▇█ ░▒▓ ▖▗▘▙\r\n",
+        "⠀⠁⠃⠇⠏⠟⠿⡿⣿\r\n",
+        "\x1b[4:3;58:2::248:113:113merr_undercurl\x1b[0m\r\n",
+        "\x1b[4:4;58:2::251:191:36mwarn_dotted__\x1b[0m\r\n",
+        "\x1b[4:5;58:2::96:165:250mhint_dashed__\x1b[0m\r\n",
+        "\x1b]8;;https://github.com/Tokeii0/LovelyShell\x07LovelyShell 文档\x1b]8;;\x07 ",
+        "\x1b]8;;javascript:alert(1)\x07unsafe\x1b]8;;\x07\r\n",
+    );
+    session.feed_bytes(stream.as_bytes());
+
+    let app = SinglePaneApp {
+        meta: make_meta(pane_id, 95, true),
+        session,
+        state: TerminalViewState::new(),
+        tokens,
+        palette: Arc::clone(&palette),
+        paint_job: None,
+        actions: Vec::new(),
+        input_blocked: false,
+        wallpaper: None,
+        pending_font_swap: None,
+        last_font_swap_ok: None,
+    };
+
+    let width = 800u32;
+    let height = 520u32;
+    let setup = Setup::new()
+        .size(width, height)
+        .theme(tokens.to_cpui_theme())
+        .fonts(build_font_set())
+        .motion(false);
+    let mut h = Harness::with(setup, app);
+    h.frame();
+    h.frame();
+
+    let cell_w = h.app.state.cell_w;
+    let line_h = h.app.state.cell_h;
+    let grid_x = h.app.meta.padding_x + lovely_ui::terminal_view::GUTTER_WIDTH;
+    let grid_y = h.app.meta.padding_y;
+    let bg_rgb = (
+        palette.terminal_bg.r,
+        palette.terminal_bg.g,
+        palette.terminal_bg.b,
+    );
+
+    // 1. Seamless vertical box-drawing continuity between row 0 (`╭` bottom tail) & row 1 (`│`)
+    //    even with `line_height = 1.28`: check the exact boundary pixels at y = grid_y + line_h!
+    let seam_y = (grid_y + line_h).round() as usize;
+    let col0_x0 = grid_x.floor() as usize;
+    let col0_x1 = (grid_x + cell_w).ceil() as usize;
+    let row0_bot_lit = (col0_x0..col0_x1).any(|x| {
+        pixel_rgb(&h.snapshot().pixels, width as usize, x, seam_y.saturating_sub(1)) != bg_rgb
+    });
+    let row1_top_lit = (col0_x0..col0_x1)
+        .any(|x| pixel_rgb(&h.snapshot().pixels, width as usize, x, seam_y) != bg_rgb);
+    assert!(
+        row0_bot_lit && row1_top_lit,
+        "vertical box-drawing join across line_height=1.28 must have zero gap pixels"
+    );
+
+    // 2. Braille `⠀` (col 0) is empty while `⣿` (col 8) renders crisp foreground dots.
+    let braille_y0 = (grid_y + 4.0 * line_h).floor() as usize;
+    let braille_y1 = (grid_y + 5.0 * line_h).ceil() as usize;
+    let count_lit = |col: usize| -> usize {
+        let cx0 = (grid_x + col as f32 * cell_w).floor() as usize;
+        let cx1 = (grid_x + (col + 1) as f32 * cell_w).ceil() as usize;
+        let mut n = 0;
+        for y in braille_y0..braille_y1 {
+            for x in cx0..cx1 {
+                if pixel_rgb(&h.snapshot().pixels, width as usize, x, y) != bg_rgb {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    assert_eq!(count_lit(0), 0, "empty Braille U+2800 must draw zero foreground pixels");
+    assert!(
+        count_lit(8) >= 16,
+        "full 8-dot Braille U+28FF must draw crisp dot matrix pixels"
+    );
+
+    // 3. UNDERCURL (row 5), DOTTED (row 6), and DASHED (row 7) render distinct SGR 58 colored bands.
+    let underline_band = |row: usize| -> Vec<(u8, u8, u8)> {
+        let uy0 = (grid_y + row as f32 * line_h + h.app.state.baseline_offset + 1.0).floor() as usize;
+        let uy1 = (grid_y + (row + 1) as f32 * line_h).ceil() as usize;
+        let ux0 = grid_x.floor() as usize;
+        let ux1 = (grid_x + 12.0 * cell_w).ceil() as usize;
+        let mut out = Vec::new();
+        for y in uy0..uy1 {
+            for x in ux0..ux1 {
+                out.push(pixel_rgb(&h.snapshot().pixels, width as usize, x, y));
+            }
+        }
+        out
+    };
+    let undercurl_px = underline_band(5);
+    let dotted_px = underline_band(6);
+    let dashed_px = underline_band(7);
+    assert!(
+        undercurl_px.iter().any(|&(r, g, b)| r > 180 && g < 150 && b < 150),
+        "UNDERCURL must render SGR 58 red wavy underline pixels"
+    );
+    assert!(
+        dotted_px.iter().any(|&(r, g, b)| r > 180 && g > 130 && b < 120),
+        "DOTTED must render SGR 58 amber dotted underline pixels"
+    );
+    assert!(
+        dashed_px.iter().any(|&(r, _g, b)| b > 180 && r < 140),
+        "DASHED must render SGR 58 blue dashed underline pixels"
+    );
+    assert_ne!(
+        dotted_px.iter().filter(|&&p| p != bg_rgb).count(),
+        dashed_px.iter().filter(|&&p| p != bg_rgb).count(),
+        "DOTTED and DASHED underlines must have distinct coverage densities"
+    );
+
+    // 4. OSC 8 safe hyperlink detection & rejection of unsafe `javascript:` scheme.
+    let snap = h.app.session.snapshot();
+    let osc8 = detect_osc8_link_at(&snap, 8, 2).expect("safe OSC 8 hyperlink detected");
+    assert_eq!(osc8.start_col, 0);
+    assert_eq!(osc8.raw_text, "LovelyShell 文档");
+    assert_eq!(
+        osc8.target,
+        lovely_term::LinkTarget::Url("https://github.com/Tokeii0/LovelyShell".into())
+    );
+    let unsafe_col = osc8.end_col + 2;
+    assert!(
+        detect_osc8_link_at(&snap, 8, unsafe_col).is_none(),
+        "unsafe javascript: OSC 8 URI must be rejected"
+    );
+
+    // 5. Mouse Alt modifier bit (8) forwarded cleanly in SGR 1006 mouse mode.
+    h.app.session.feed_bytes(b"\x1b[?1000;1006h");
+    h.frame();
+    h.app.actions.clear();
+    h.app.state.test_alt_override = true;
+    h.click_at((grid_x + cell_w * 2.5, grid_y + line_h * 1.5));
+    h.app.state.test_alt_override = false;
+    let alt_press = h.app.actions.iter().any(|a| match a {
+        TerminalPaneAction::SendBytes { bytes, .. } => {
+            std::str::from_utf8(bytes).is_ok_and(|s| s.starts_with("\x1b[<8;"))
+        }
+        _ => false,
+    });
+    assert!(
+        alt_press,
+        "Alt+Click in SGR 1006 mouse mode must set Alt bit (8 -> CSI <8;...M)"
     );
 }

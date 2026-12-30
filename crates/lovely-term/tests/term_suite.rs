@@ -11,7 +11,7 @@ use lovely_config::{
 };
 use lovely_term::{
     BASH_INIT_SCRIPT, ClosePaneResult, FocusDirection, GutterCommandStatus, InputModifiers,
-    LeafPersistInfo, LinkTarget, LogHighlighter, MouseAction, MouseButton, OscEvent,
+    KeypadKey, LeafPersistInfo, LinkTarget, LogHighlighter, MouseAction, MouseButton, OscEvent,
     OscInterceptor, PTY_SIGNAL_RESIZE_WINDOW, PTY_SIGNAL_SHOWHIDE_WINDOW, PWSH_INIT_SCRIPT, PaneId,
     RectF, SearchState, SelectionType, SessionOptions, Side, SplitAxis, SplitNode, SplitterPath,
     TermColor, TermKey, TermModeFlags, TermWakeupEvent, TerminalSession, ZSH_RC_SCRIPT,
@@ -1752,4 +1752,267 @@ fn attached_conpty_default_dims_client_exit_code_and_force_terminate_on_drop() {
         wait, WAIT_OBJECT_0,
         "expected still-running client_proc to be terminated cleanly on drop"
     );
+}
+
+#[test]
+fn kitty_keyboard_protocol_handshake_csi_u_encoding_and_pop_restore() {
+    let session = TerminalSession::new_headless(80, 24);
+    let shift = InputModifiers {
+        shift: true,
+        ctrl: false,
+        alt: false,
+    };
+    let ctrl = InputModifiers {
+        shift: false,
+        ctrl: true,
+        alt: false,
+    };
+    let alt = InputModifiers {
+        shift: false,
+        ctrl: false,
+        alt: true,
+    };
+    let ctrl_shift = InputModifiers {
+        shift: true,
+        ctrl: true,
+        alt: false,
+    };
+
+    // 1. Initial Kitty query `CSI ? u` must reply `\x1b[?0u`, and legacy encoding stays compatible.
+    session.feed_bytes(b"\x1b[?u");
+    assert_eq!(session.take_headless_written(), b"\x1b[?0u");
+    let legacy_mode = session.mode_flags();
+    assert!(!legacy_mode.kitty_keyboard_active());
+    assert_eq!(legacy_mode.kitty_flags_bits(), 0);
+    // Legacy shell safety: Shift+Enter stays `\r` (never emits raw CSI u garbage into CMD/PSReadLine).
+    assert_eq!(encode_key(TermKey::Enter, shift, legacy_mode), Some(b"\r".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('i'), ctrl, legacy_mode), Some(vec![0x09]));
+    assert_eq!(encode_key(TermKey::Escape, InputModifiers::NONE, legacy_mode), Some(vec![0x1B]));
+
+    // 2. Push Kitty flag 1 (`DISAMBIGUATE_ESC_CODES`: `CSI > 1 u`) + query `CSI ? u`.
+    session.feed_bytes(b"\x1b[>1u\x1b[?u");
+    assert_eq!(session.take_headless_written(), b"\x1b[?1u");
+    let kitty1 = session.mode_flags();
+    assert!(kitty1.kitty_disambiguate_esc_codes);
+    assert!(kitty1.kitty_keyboard_active());
+    assert_eq!(kitty1.kitty_flags_bits(), 1);
+
+    // Core Kitty CSI u disambiguation (Claude Code / Codex / Neovim / Helix / Zellij).
+    assert_eq!(encode_key(TermKey::Enter, InputModifiers::NONE, kitty1), Some(b"\r".to_vec()));
+    assert_eq!(encode_key(TermKey::Enter, shift, kitty1), Some(b"\x1b[13;2u".to_vec()));
+    assert_eq!(encode_key(TermKey::Enter, ctrl, kitty1), Some(b"\x1b[13;5u".to_vec()));
+    assert_eq!(encode_key(TermKey::Enter, ctrl_shift, kitty1), Some(b"\x1b[13;6u".to_vec()));
+    assert_eq!(encode_key(TermKey::Enter, alt, kitty1), Some(b"\x1b[13;3u".to_vec()));
+
+    assert_eq!(encode_key(TermKey::Tab, InputModifiers::NONE, kitty1), Some(b"\t".to_vec()));
+    assert_eq!(encode_key(TermKey::Tab, shift, kitty1), Some(b"\x1b[9;2u".to_vec()));
+    assert_eq!(encode_key(TermKey::Tab, ctrl, kitty1), Some(b"\x1b[9;5u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('i'), ctrl, kitty1), Some(b"\x1b[105;5u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('I'), ctrl, kitty1), Some(b"\x1b[105;5u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('i'), ctrl_shift, kitty1), Some(b"\x1b[105;6u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('m'), ctrl, kitty1), Some(b"\x1b[109;5u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('['), ctrl, kitty1), Some(b"\x1b[91;5u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char(' '), shift, kitty1), Some(b"\x1b[32;2u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char(' '), ctrl, kitty1), Some(b"\x1b[32;5u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('a'), alt, kitty1), Some(b"\x1b[97;3u".to_vec()));
+    assert_eq!(encode_key(TermKey::Escape, InputModifiers::NONE, kitty1), Some(b"\x1b[27u".to_vec()));
+    assert_eq!(encode_key(TermKey::Backspace, InputModifiers::NONE, kitty1), Some(vec![0x7F]));
+    assert_eq!(encode_key(TermKey::Backspace, ctrl, kitty1), Some(b"\x1b[127;5u".to_vec()));
+    assert_eq!(encode_key(TermKey::F(3), InputModifiers::NONE, kitty1), Some(b"\x1b[13~".to_vec()));
+    // Plain unmodified printable chars still pass UTF-8 directly under flag 1.
+    assert_eq!(encode_key(TermKey::Char('a'), InputModifiers::NONE, kitty1), Some(b"a".to_vec()));
+
+    // 3. Push flag 13 (`1 | 4 | 8` = disambiguate + alternate keys + report all keys as esc).
+    session.feed_bytes(b"\x1b[>13u\x1b[?u");
+    assert_eq!(session.take_headless_written(), b"\x1b[?13u");
+    let kitty13 = session.mode_flags();
+    assert!(kitty13.kitty_disambiguate_esc_codes);
+    assert!(kitty13.kitty_report_alternate_keys);
+    assert!(kitty13.kitty_report_all_keys_as_esc);
+    assert_eq!(encode_key(TermKey::Enter, InputModifiers::NONE, kitty13), Some(b"\x1b[13u".to_vec()));
+    assert_eq!(encode_key(TermKey::Tab, InputModifiers::NONE, kitty13), Some(b"\x1b[9u".to_vec()));
+    assert_eq!(encode_key(TermKey::Backspace, InputModifiers::NONE, kitty13), Some(b"\x1b[127u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('a'), InputModifiers::NONE, kitty13), Some(b"\x1b[97u".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('i'), ctrl_shift, kitty13), Some(b"\x1b[105:73;6u".to_vec()));
+
+    // 4. Pop both pushed modes (`CSI < 2 u`) and verify full fallback to legacy xterm encoding.
+    session.feed_bytes(b"\x1b[<2u\x1b[?u");
+    assert_eq!(session.take_headless_written(), b"\x1b[?0u");
+    let restored = session.mode_flags();
+    assert!(!restored.kitty_keyboard_active());
+    assert_eq!(encode_key(TermKey::Enter, shift, restored), Some(b"\r".to_vec()));
+    assert_eq!(encode_key(TermKey::Char('i'), ctrl, restored), Some(vec![0x09]));
+    assert_eq!(encode_key(TermKey::Escape, InputModifiers::NONE, restored), Some(vec![0x1B]));
+    assert_eq!(encode_key(TermKey::Tab, shift, restored), Some(b"\x1b[Z".to_vec()));
+}
+
+#[test]
+fn app_keypad_and_numeric_keypad_encoding() {
+    let session = TerminalSession::new_headless(80, 24);
+    assert!(!session.mode_flags().app_keypad);
+
+    // Numeric keypad mode (`DECKPNM` default): emits plain digits/operators and Enter `\r`.
+    let num_mode = session.mode_flags();
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Digit(0)), InputModifiers::NONE, num_mode), Some(b"0".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Digit(9)), InputModifiers::NONE, num_mode), Some(b"9".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Enter), InputModifiers::NONE, num_mode), Some(b"\r".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Add), InputModifiers::NONE, num_mode), Some(b"+".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Decimal), InputModifiers::NONE, num_mode), Some(b".".to_vec()));
+
+    // Enable Application Keypad mode (`DECKPAM`: `ESC =`).
+    session.feed_bytes(b"\x1b=");
+    let app_kp = session.mode_flags();
+    assert!(app_kp.app_keypad);
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Digit(0)), InputModifiers::NONE, app_kp), Some(b"\x1bOp".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Digit(5)), InputModifiers::NONE, app_kp), Some(b"\x1bOu".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Digit(9)), InputModifiers::NONE, app_kp), Some(b"\x1bOy".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Enter), InputModifiers::NONE, app_kp), Some(b"\x1bOM".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Decimal), InputModifiers::NONE, app_kp), Some(b"\x1bOn".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Add), InputModifiers::NONE, app_kp), Some(b"\x1bOk".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Subtract), InputModifiers::NONE, app_kp), Some(b"\x1bOm".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Multiply), InputModifiers::NONE, app_kp), Some(b"\x1bOj".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Divide), InputModifiers::NONE, app_kp), Some(b"\x1bOo".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Equal), InputModifiers::NONE, app_kp), Some(b"\x1bOX".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Comma), InputModifiers::NONE, app_kp), Some(b"\x1bOl".to_vec()));
+
+    // Disable Application Keypad mode (`DECKPNM`: `ESC >`).
+    session.feed_bytes(b"\x1b>");
+    assert!(!session.mode_flags().app_keypad);
+
+    // Kitty `REPORT_ALL_KEYS_AS_ESC` encodes keypad via Kitty PUA codepoints (57399..=57416).
+    let kitty_all = TermModeFlags {
+        kitty_report_all_keys_as_esc: true,
+        ..Default::default()
+    };
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Digit(5)), InputModifiers::NONE, kitty_all), Some(b"\x1b[57404u".to_vec()));
+    assert_eq!(encode_key(TermKey::Keypad(KeypadKey::Enter), InputModifiers::NONE, kitty_all), Some(b"\x1b[57414u".to_vec()));
+}
+
+#[test]
+fn dec_2026_sync_update_pending_deadline_and_timeout_flush() {
+    let session = TerminalSession::new_headless(60, 8);
+    assert!(!session.has_pending_sync_update());
+    assert!(session.sync_flush_deadline().is_none());
+
+    // Open synchronized update (`CSI ? 2026 h`) without closing: bytes stay buffered tear-free.
+    session.feed_bytes(b"\x1b[?2026hSYNC_BUFFERED_FRAME");
+    assert!(session.has_pending_sync_update());
+    let deadline = session
+        .sync_flush_deadline()
+        .expect("expected active DEC 2026 flush deadline");
+    assert!(deadline > Instant::now());
+    assert!(
+        !session.snapshot().line_text(0).contains("SYNC_BUFFERED_FRAME"),
+        "buffered DEC 2026 content must not tear onto screen before end marker"
+    );
+
+    // Closing with `CSI ? 2026 l` atomically renders and clears pending state.
+    session.feed_bytes(b"\x1b[?2026l");
+    assert!(!session.has_pending_sync_update());
+    assert!(session.sync_flush_deadline().is_none());
+    assert!(session.snapshot().line_text(0).contains("SYNC_BUFFERED_FRAME"));
+
+    // Unclosed `CSI ? 2026 h` safety flush via `flush_sync_timeout()` after 150ms deadline.
+    session.feed_bytes(b"\r\n\x1b[?2026hUNCLOSED_TIMEOUT_TEXT");
+    assert!(session.has_pending_sync_update());
+    assert!(!session.flush_sync_timeout(), "should not flush before 150ms deadline");
+    std::thread::sleep(Duration::from_millis(175));
+    assert!(session.flush_sync_timeout(), "should flush once 150ms deadline passes");
+    assert!(!session.has_pending_sync_update());
+    assert!(
+        (0..8).any(|r| session.snapshot().line_text(r).contains("UNCLOSED_TIMEOUT_TEXT")),
+        "expected unclosed DEC 2026 payload to render after timeout flush"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn attached_conpty_peek_named_pipe_coalesces_burst_writes() {
+    use std::io::Write;
+    use std::os::windows::io::OwnedHandle;
+    use std::sync::atomic::AtomicUsize;
+
+    let (_in_r, term_in_write) = create_win32_anonymous_pipe();
+    let (term_out_read, mut term_out_write) = create_win32_anonymous_pipe();
+    let (_sig_r, signal_write) = create_win32_anonymous_pipe();
+    let (_ref_r, ref_write) = create_win32_anonymous_pipe();
+
+    let output_wakeups = Arc::new(AtomicUsize::new(0));
+    let wakeups_cb = Arc::clone(&output_wakeups);
+
+    let session = TerminalSession::attach_handoff(
+        AttachedConPtyHandles {
+            term_in_write,
+            term_out_read,
+            signal_write,
+            reference: OwnedHandle::from(ref_write),
+            server_proc: None,
+            client_proc: None,
+            title: None,
+            initial_cols: 80,
+            initial_rows: 24,
+        },
+        SessionOptions::default(),
+        Arc::new(move |ev| {
+            if matches!(ev, TermWakeupEvent::Output(_)) {
+                wakeups_cb.fetch_add(1, Ordering::AcqRel);
+            }
+        }),
+    )
+    .expect("attach_handoff for coalescing test");
+
+    // 1. Rapidly write 8 consecutive 4 KiB chunks (32 KiB total, ending with marker) to simulate
+    //    a high-frequency `btop` / AI CLI frame burst. `PeekNamedPipe` should coalesce them into
+    //    dramatically fewer `TermWakeupEvent::Output` wakeups than 8!
+    let chunk_body = format!("{}\r\n", "B".repeat(4094));
+    assert_eq!(chunk_body.len(), 4096);
+    for _ in 0..7 {
+        term_out_write
+            .write_all(chunk_body.as_bytes())
+            .expect("write burst chunk");
+    }
+    term_out_write
+        .write_all(b"COALESCE_BURST_END\r\n")
+        .expect("write burst end marker");
+    term_out_write.flush().expect("flush burst");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let snap = session.snapshot();
+        if (0..snap.rows).any(|r| snap.line_text(r).contains("COALESCE_BURST_END")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let snap = session.snapshot();
+    assert!(
+        (0..snap.rows).any(|r| snap.line_text(r).contains("COALESCE_BURST_END")),
+        "expected coalesced burst marker in terminal snapshot"
+    );
+    let burst_wakeups = output_wakeups.load(Ordering::Acquire);
+    assert!(
+        (1..=4).contains(&burst_wakeups),
+        "expected PeekNamedPipe to coalesce 8 burst writes into <= 4 wakeups, got {burst_wakeups}"
+    );
+
+    // 2. Verify a single interactive echo byte wakes promptly with zero artificial delay.
+    let before = output_wakeups.load(Ordering::Acquire);
+    let t_echo = Instant::now();
+    term_out_write.write_all(b"X").expect("write single echo");
+    term_out_write.flush().expect("flush single echo");
+    while output_wakeups.load(Ordering::Acquire) == before && t_echo.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        output_wakeups.load(Ordering::Acquire) > before,
+        "expected single-byte interactive wakeup"
+    );
+    assert!(
+        t_echo.elapsed() < Duration::from_millis(200),
+        "single-byte echo wakeup too slow: {:?}",
+        t_echo.elapsed()
+    );
+
+    drop(term_out_write);
+    session.kill_and_wait();
 }

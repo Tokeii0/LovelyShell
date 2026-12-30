@@ -23,8 +23,8 @@ pub use alacritty_terminal::selection::SelectionType;
 pub use git::{GitStatusInfo, GitStatusMonitor, parse_porcelain_v2, query_git_status};
 pub use highlight::{HighlightSpan, LogHighlighter};
 pub use input::{
-    InputModifiers, MouseAction, MouseButton, TermKey, encode_alternate_scroll, encode_focus,
-    encode_key, encode_mouse_sgr, encode_paste,
+    InputModifiers, KeypadKey, MouseAction, MouseButton, TermKey, encode_alternate_scroll,
+    encode_focus, encode_key, encode_mouse_sgr, encode_paste,
 };
 pub use links::{DetectedLink, LinkTarget, detect_link_at, detect_links_in_line, split_path_line_col};
 pub use osc::{

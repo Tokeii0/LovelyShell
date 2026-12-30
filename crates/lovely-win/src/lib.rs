@@ -7,8 +7,9 @@
 //! - Native Win32 CPU/memory resource sampler (`sysmon`)
 //! - GitHub Releases auto-updater with SHA-256 verification (`updater`)
 //! - Windows 11 Default Terminal (`ITerminalHandoff3` COM + Sparse Package + IPC) (`default_terminal`)
-//! - Windows 11 `Win + X` Terminal shortcut replacement & Explorer refresh (`winx`)
+//! - Windows Explorer right-click context menu & UAC elevation helpers (`context_menu`)
 
+pub mod context_menu;
 pub mod default_terminal;
 pub mod desktop;
 pub mod discovery;
@@ -18,11 +19,18 @@ pub mod notify;
 pub mod shell_open;
 pub mod sysmon;
 pub mod updater;
-pub mod winx;
 
 /// Crate identifier.
 pub const CRATE_NAME: &str = "lovely-win";
 
+pub use context_menu::{
+    CONTEXT_MENU_KEY_ADMIN, CONTEXT_MENU_KEY_NORMAL, CONTEXT_MENU_LABEL_ADMIN,
+    CONTEXT_MENU_LABEL_NORMAL, WINDOWS_APP_EXECUTION_ALIASES_URI, build_elevated_cwd_args,
+    is_context_menu_registered, is_context_menu_registered_under, launch_elevated_self,
+    open_windows_app_execution_aliases_settings, register_context_menu,
+    register_context_menu_under, sanitize_explorer_dir_arg, unregister_context_menu,
+    unregister_context_menu_under,
+};
 pub use default_terminal::{
     CLSID_CONHOST_STR, CLSID_DEFAULT_DELEGATION_STR, COM_HANDOFF_ARG, ComHandoffOutcome,
     ComServerRegistration, ConsoleHostInfo, DefaultTerminalStatus, HandoffPipeServer,
@@ -68,12 +76,4 @@ pub use updater::{
     UpdateCheckOutcome, UpdateDownloadEvent, UpdaterWakeup, apply_staged_update_and_relaunch,
     build_apply_update_script, check_latest_release_async, download_and_verify_async,
     is_newer_version, parse_semver, parse_sha256sums, sha256_file_hex, sha256_hex,
-};
-pub use winx::{
-    WINX_ADMIN_LABEL, WINX_ADMIN_LNK, WINX_HASH_SALT, WINX_NORMAL_LABEL, WINX_NORMAL_LNK,
-    build_updated_desktop_ini, compute_winx_hash, compute_winx_hash_with_env,
-    decode_desktop_ini_bytes, encode_desktop_ini_utf16le, generalize_winx_target_path,
-    is_winx_menu_replaced, is_winx_menu_replaced_in, is_winx_terminal_slot_lnk,
-    normalize_shortcut_target_path, replace_winx_menu, replace_winx_menu_in,
-    restart_explorer_smoothly, restore_winx_menu, restore_winx_menu_in,
 };

@@ -54,6 +54,17 @@ fn default_config_toml_roundtrip_and_partial_defaults() {
     assert!((cfg.appearance.line_height - 1.28).abs() < f32::EPSILON);
     assert_eq!(cfg.appearance.backdrop, BackdropMode::Mica);
     assert!(cfg.window.check_updates_on_startup);
+    assert!(cfg.terminal.tui_passthrough_shortcuts);
+    assert!(cfg.terminal.tui_enhance_contrast);
+    let partial_tui: AppConfig = toml::from_str("[terminal]\nscrollback_lines = 5000\n").unwrap();
+    assert!(partial_tui.terminal.tui_passthrough_shortcuts);
+    assert!(partial_tui.terminal.tui_enhance_contrast);
+    let disabled_tui: AppConfig = toml::from_str(
+        "[terminal]\ntui_passthrough_shortcuts = false\ntui_enhance_contrast = false\n",
+    )
+    .unwrap();
+    assert!(!disabled_tui.terminal.tui_passthrough_shortcuts);
+    assert!(!disabled_tui.terminal.tui_enhance_contrast);
     assert!((cfg.appearance.window_opacity - 0.94).abs() < f32::EPSILON);
     assert_eq!(cfg.appearance.wallpaper.path, None);
     assert_eq!(cfg.appearance.wallpaper.scope, WallpaperScope::Window);

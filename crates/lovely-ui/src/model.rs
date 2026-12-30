@@ -568,7 +568,7 @@ pub struct DefaultTerminalViewStatus {
     pub sparse_package_registered: bool,
     pub com_registry_registered: bool,
     pub is_active_default: bool,
-    pub winx_replaced: bool,
+    pub context_menu_registered: bool,
     pub busy: bool,
     pub feedback: Option<String>,
     pub feedback_is_error: bool,
@@ -581,9 +581,10 @@ pub enum DefaultTerminalAction {
     UnregisterSparsePackage,
     SetAsDefault,
     RestoreDefault,
-    ReplaceWinXMenu,
-    RestoreWinXMenu,
+    RegisterContextMenu,
+    UnregisterContextMenu,
     OpenWindowsSettings,
+    OpenExecutionAliasesSettings,
     RefreshStatus,
 }
 

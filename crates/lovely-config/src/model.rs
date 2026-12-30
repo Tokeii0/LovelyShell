@@ -420,6 +420,12 @@ pub struct TerminalConfig {
     pub word_separators: String,
     #[serde(default)]
     pub prompt: PromptConfig,
+    /// Pass single-Ctrl shortcuts (`Ctrl+B`, `Ctrl+K`, `Alt+Arrows`, etc.) through to full-screen TUIs.
+    #[serde(default = "default_true")]
+    pub tui_passthrough_shortcuts: bool,
+    /// Automatically strengthen wallpaper scrim contrast while a full-screen Alt-Screen TUI is active.
+    #[serde(default = "default_true")]
+    pub tui_enhance_contrast: bool,
 }
 
 impl Default for TerminalConfig {
@@ -436,6 +442,8 @@ impl Default for TerminalConfig {
             confirm_close_running: false,
             word_separators: default_word_separators(),
             prompt: PromptConfig::default(),
+            tui_passthrough_shortcuts: true,
+            tui_enhance_contrast: true,
         }
     }
 }

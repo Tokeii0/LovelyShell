@@ -807,6 +807,24 @@ fn cpui_test_settings_terminal_prompt_controls() {
     assert!(h.find(Role::TextInput, "路径前缀").is_none());
     assert!(h.find(Role::Switch, "显示 Git 分支").is_none());
     assert!(h.find(Role::Switch, "Nerd Font 图标").is_none());
+
+    // Scroll down to `交互与集成` and verify the two TUI switches exist & persist cleanly.
+    h.scroll_at((680.0, 380.0), 0.0, 260.0);
+    h.frame();
+    assert!(h.app.state.draft.terminal.tui_passthrough_shortcuts);
+    assert!(h.app.state.draft.terminal.tui_enhance_contrast);
+    h.click(Role::Switch, "全屏 TUI 穿透单 Ctrl 快捷键");
+    assert!(!h.app.state.draft.terminal.tui_passthrough_shortcuts);
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if !saved.terminal.tui_passthrough_shortcuts
+    ));
+    h.click(Role::Switch, "全屏 TUI 自动增强壁纸对比度");
+    assert!(!h.app.state.draft.terminal.tui_enhance_contrast);
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if !saved.terminal.tui_enhance_contrast
+    ));
 }
 
 #[test]
@@ -1067,16 +1085,11 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
 
     assert!(h.find(Role::Label, "默认终端").is_some());
     assert!(h.find(Role::Label, "未注册").is_some());
-    assert_eq!(
-        h.all(Role::Label)
-            .iter()
-            .filter(|el| el.name() == Some("系统默认"))
-            .count(),
-        2
-    );
-    assert!(h.find(Role::Label, "Win+X 菜单").is_some());
+    assert!(h.find(Role::Label, "系统默认").is_some());
+    assert!(h.find(Role::Label, "右键菜单").is_some());
+    assert!(h.find(Role::Label, "未添加").is_some());
 
-    // 1. Unregistered / system default -> `注册到列表`, `系统设置`, `设为默认`, `替换菜单` emit exact actions.
+    // 1. Unregistered / system default / no context menu -> exact action dispatch.
     h.click(Role::Button, "注册到列表");
     assert_eq!(
         h.app.state.take_default_terminal_action(),
@@ -1090,20 +1103,25 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
         Some(DefaultTerminalAction::OpenWindowsSettings)
     );
 
+    h.click(Role::Button, "执行别名");
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        Some(DefaultTerminalAction::OpenExecutionAliasesSettings)
+    );
+
     h.click(Role::Button, "设为默认");
     assert_eq!(
         h.app.state.take_default_terminal_action(),
         Some(DefaultTerminalAction::SetAsDefault)
     );
 
-    h.click(Role::Button, "替换菜单");
+    h.click(Role::Button, "添加到右键");
     assert_eq!(
         h.app.state.take_default_terminal_action(),
-        Some(DefaultTerminalAction::ReplaceWinXMenu)
+        Some(DefaultTerminalAction::RegisterContextMenu)
     );
 
-    // 2. Registered, active default, & Win+X replaced -> labels flip to `已注册` / `已接管` / `已替换`
-    //    with `注销` / `恢复默认` (default) / `恢复默认` (Win+X) + feedback line.
+    // 2. Registered, active default, & context menu added -> labels flip to `已注册` / `已接管` / `已添加`.
     h.app
         .state
         .set_default_terminal_status(DefaultTerminalViewStatus {
@@ -1112,9 +1130,9 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
             sparse_package_registered: true,
             com_registry_registered: true,
             is_active_default: true,
-            winx_replaced: true,
+            context_menu_registered: true,
             busy: false,
-            feedback: Some("已设为默认终端".into()),
+            feedback: Some("已添加资源管理器右键菜单".into()),
             feedback_is_error: false,
         });
     h.frame();
@@ -1123,8 +1141,8 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
 
     assert!(h.find(Role::Label, "已注册").is_some());
     assert!(h.find(Role::Label, "已接管").is_some());
-    assert!(h.find(Role::Label, "已替换").is_some());
-    assert!(h.find(Role::Label, "已设为默认终端").is_some());
+    assert!(h.find(Role::Label, "已添加").is_some());
+    assert!(h.find(Role::Label, "已添加资源管理器右键菜单").is_some());
 
     h.click(Role::Button, "注销");
     assert_eq!(
@@ -1132,29 +1150,19 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
         Some(DefaultTerminalAction::UnregisterSparsePackage)
     );
 
-    let mut restore_btns: Vec<_> = h
-        .all(Role::Button)
-        .into_iter()
-        .filter(|el| el.name() == Some("恢复默认"))
-        .collect();
-    restore_btns.sort_by(|a, b| a.rect().y.total_cmp(&b.rect().y));
-    assert_eq!(
-        restore_btns.len(),
-        2,
-        "expected two `恢复默认` buttons (默认接管 and Win+X 菜单)"
-    );
-    h.click_at(restore_btns[0].center());
+    h.click(Role::Button, "恢复默认");
     assert_eq!(
         h.app.state.take_default_terminal_action(),
         Some(DefaultTerminalAction::RestoreDefault)
     );
-    h.click_at(restore_btns[1].center());
+
+    h.click(Role::Button, "移除");
     assert_eq!(
         h.app.state.take_default_terminal_action(),
-        Some(DefaultTerminalAction::RestoreWinXMenu)
+        Some(DefaultTerminalAction::UnregisterContextMenu)
     );
 
-    // 3. Busy state disables all buttons (including Win+X) and blocks duplicate actions.
+    // 3. Busy state disables all buttons and blocks duplicate actions.
     h.app
         .state
         .set_default_terminal_status(DefaultTerminalViewStatus {
@@ -1163,7 +1171,7 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
             sparse_package_registered: false,
             com_registry_registered: false,
             is_active_default: false,
-            winx_replaced: false,
+            context_menu_registered: false,
             busy: true,
             feedback: Some("需开启开发者模式".into()),
             feedback_is_error: true,
@@ -1173,13 +1181,15 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
     assert!(h.find(Role::Label, "需开启开发者模式").is_some());
     let reg_btn = h.get(Role::Button, "注册到列表");
     h.click_at(reg_btn.center());
+    let alias_btn = h.get(Role::Button, "执行别名");
+    h.click_at(alias_btn.center());
     let set_btn = h.get(Role::Button, "设为默认");
     h.click_at(set_btn.center());
-    let winx_btn = h.get(Role::Button, "替换菜单");
-    h.click_at(winx_btn.center());
+    let ctx_btn = h.get(Role::Button, "添加到右键");
+    h.click_at(ctx_btn.center());
     assert_eq!(
         h.app.state.take_default_terminal_action(),
         None,
-        "busy state must disable default terminal & Win+X action buttons"
+        "busy state must disable default terminal & context menu action buttons"
     );
 }

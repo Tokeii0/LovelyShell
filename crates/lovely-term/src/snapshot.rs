@@ -358,6 +358,16 @@ pub struct TermModeFlags {
     pub alternate_scroll: bool,
     pub line_feed_new_line: bool,
     pub show_cursor: bool,
+    /// Kitty keyboard protocol flag 1 (`DISAMBIGUATE_ESC_CODES`).
+    pub kitty_disambiguate_esc_codes: bool,
+    /// Kitty keyboard protocol flag 2 (`REPORT_EVENT_TYPES`).
+    pub kitty_report_event_types: bool,
+    /// Kitty keyboard protocol flag 4 (`REPORT_ALTERNATE_KEYS`).
+    pub kitty_report_alternate_keys: bool,
+    /// Kitty keyboard protocol flag 8 (`REPORT_ALL_KEYS_AS_ESC`).
+    pub kitty_report_all_keys_as_esc: bool,
+    /// Kitty keyboard protocol flag 16 (`REPORT_ASSOCIATED_TEXT`).
+    pub kitty_report_associated_text: bool,
 }
 
 impl TermModeFlags {
@@ -375,6 +385,11 @@ impl TermModeFlags {
             alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
             line_feed_new_line: mode.contains(TermMode::LINE_FEED_NEW_LINE),
             show_cursor: mode.contains(TermMode::SHOW_CURSOR),
+            kitty_disambiguate_esc_codes: mode.contains(TermMode::DISAMBIGUATE_ESC_CODES),
+            kitty_report_event_types: mode.contains(TermMode::REPORT_EVENT_TYPES),
+            kitty_report_alternate_keys: mode.contains(TermMode::REPORT_ALTERNATE_KEYS),
+            kitty_report_all_keys_as_esc: mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC),
+            kitty_report_associated_text: mode.contains(TermMode::REPORT_ASSOCIATED_TEXT),
         }
     }
 
@@ -382,6 +397,26 @@ impl TermModeFlags {
     #[inline]
     pub const fn mouse_mode_active(self) -> bool {
         self.mouse_report_click || self.mouse_drag || self.mouse_motion
+    }
+
+    /// True if any Kitty keyboard protocol enhancement flag is active.
+    #[inline]
+    pub const fn kitty_keyboard_active(self) -> bool {
+        self.kitty_disambiguate_esc_codes
+            || self.kitty_report_event_types
+            || self.kitty_report_alternate_keys
+            || self.kitty_report_all_keys_as_esc
+            || self.kitty_report_associated_text
+    }
+
+    /// Bitmask of active Kitty keyboard protocol flags (`0..=31`).
+    #[inline]
+    pub const fn kitty_flags_bits(self) -> u8 {
+        (if self.kitty_disambiguate_esc_codes { 1 } else { 0 })
+            | (if self.kitty_report_event_types { 2 } else { 0 })
+            | (if self.kitty_report_alternate_keys { 4 } else { 0 })
+            | (if self.kitty_report_all_keys_as_esc { 8 } else { 0 })
+            | (if self.kitty_report_associated_text { 16 } else { 0 })
     }
 }
 

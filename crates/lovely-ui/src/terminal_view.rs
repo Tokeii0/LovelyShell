@@ -17,8 +17,8 @@ use cpui::{
 };
 use lovely_config::{CursorStyle, ThemePalette};
 use lovely_term::{
-    CellStyleFlags, CursorKind, DetectedLink, GutterCommandStatus, InputModifiers, MouseAction,
-    MouseButton, PaneId, SelectionType, Side, TermKey, TerminalSession,
+    CellStyleFlags, CursorKind, DetectedLink, GutterCommandStatus, InputModifiers, LinkTarget,
+    MouseAction, MouseButton, PaneId, SelectionType, Side, TermKey, TerminalSession,
     TerminalSnapshot, detect_link_at, encode_alternate_scroll, encode_key, encode_mouse_sgr,
 };
 
@@ -188,6 +188,8 @@ pub struct TerminalViewState {
     pub ime_preedit_cursor: Option<(usize, usize)>,
     /// Set to `true` by the host controller to move CPUI keyboard focus onto this pane.
     pub wants_focus: bool,
+    /// Optional headless test override simulating `Alt` held during pointer events.
+    pub test_alt_override: bool,
     last_rect: Rect,
     last_hovered: bool,
     cached_snapshot: Option<(u64, Arc<TerminalSnapshot>)>,
@@ -219,6 +221,7 @@ impl Default for TerminalViewState {
             ime_preedit: String::new(),
             ime_preedit_cursor: None,
             wants_focus: false,
+            test_alt_override: false,
             last_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             last_hovered: false,
             cached_snapshot: None,
@@ -248,7 +251,7 @@ impl TerminalViewState {
 
     /// Return cached `Arc<TerminalSnapshot>` when `session.revision()` is unchanged,
     /// avoiding `Term` locking, grid copying, and regex highlight scans on idle/hover frames.
-    fn get_or_refresh_snapshot(&mut self, session: &TerminalSession) -> Arc<TerminalSnapshot> {
+    pub fn get_or_refresh_snapshot(&mut self, session: &TerminalSession) -> Arc<TerminalSnapshot> {
         let rev = session.revision();
         if let Some((cached_rev, ref snap)) = self.cached_snapshot
             && cached_rev == rev
@@ -327,7 +330,7 @@ pub struct PanePaintJob {
     pub tag: u32,
     pub pane_id: PaneId,
     pub snapshot: Arc<TerminalSnapshot>,
-    pub palette: ThemePalette,
+    pub palette: Arc<ThemePalette>,
     pub tokens: UiTokens,
     pub mono_font: Font,
     pub line_height_mult: f32,
@@ -355,7 +358,7 @@ pub fn render_terminal_pane_slot(
     session: &TerminalSession,
     state: &mut TerminalViewState,
     tokens: &UiTokens,
-    palette: &ThemePalette,
+    palette: &Arc<ThemePalette>,
     cursor_style: CursorStyle,
     input_blocked: bool,
     wallpaper: Option<&WallpaperBackdrop>,
@@ -633,7 +636,7 @@ pub fn render_terminal_pane_slot(
         tag: meta.custom_area_tag,
         pane_id,
         snapshot,
-        palette: palette.clone(),
+        palette: Arc::clone(palette),
         tokens: *tokens,
         mono_font,
         line_height_mult: line_mult,
@@ -811,12 +814,9 @@ fn handle_pointer_input(
     let pointer = ui.pointer();
     let shift = ui.input().shift;
     let ctrl = ui.input().command;
+    let alt = pointer_alt_held(ui, state);
     let pty_mouse = snapshot.mode.mouse_mode_active() && !shift;
-    let mods = InputModifiers {
-        shift,
-        ctrl,
-        alt: false,
-    };
+    let mods = InputModifiers { shift, ctrl, alt };
 
     if scrollbar_handled_early {
         if area.hovered() || state.scrollbar_dragging {
@@ -893,7 +893,8 @@ fn handle_pointer_input(
         state.bump_revision();
     }
 
-    // Track Ctrl+Hover (and initial Ctrl+Press) clickable links.
+    // Track Ctrl+Hover (and initial Ctrl+Press) clickable links:
+    // prioritize explicit OSC 8 hyperlinks with safe URI schemes before falling back to text regex.
     if area.hovered()
         && !over_scrollbar
         && ctrl
@@ -901,13 +902,15 @@ fn handle_pointer_input(
         && over_gutter_mark.is_none()
     {
         if let Some((col, row, _)) = pointer_cell {
-            let line_text = snapshot.line_text(row);
-            let detected = detect_link_at(
-                &line_text,
-                col,
-                meta.cwd.as_deref(),
-                meta.wsl_distro.as_deref(),
-            );
+            let detected = detect_osc8_link_at(snapshot, row, col).or_else(|| {
+                let line_text = snapshot.line_text(row);
+                detect_link_at(
+                    &line_text,
+                    col,
+                    meta.cwd.as_deref(),
+                    meta.wsl_distro.as_deref(),
+                )
+            });
             let next_row = detected.as_ref().map(|_| row);
             if state.hovered_link != detected || state.hovered_link_row != next_row {
                 state.hovered_link = detected;
@@ -1369,9 +1372,10 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
                     let cell_rect = Rect::new(cell_x, row_y, cell_w * span_cells as f32, line_h);
 
                     if cell.zerowidth.is_none()
-                        && paint_powerline_or_prompt_glyph(frame, cell_rect, cell.c, fg, clip)
+                        && (paint_powerline_or_prompt_glyph(frame, cell_rect, cell.c, fg, clip)
+                            || paint_tui_vector_glyph(frame, cell_rect, cell.c, fg, clip))
                     {
-                        // Rendered via native pixel-snapped vector geometry (zero Nerd Font needed).
+                        // Rendered via native pixel-snapped vector geometry (zero seams or font fallback).
                     } else if let Some(ref zw) = cell.zerowidth {
                         cluster_buf.clear();
                         cluster_buf.push(cell.c);
@@ -1425,7 +1429,7 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
                     }
                 }
 
-                // Decorations: underline / strikeout.
+                // Decorations: underline (solid, double, curly undercurl, dotted, dashed) & strikeout.
                 if cell.flags.has_underline() || cell.flags.is_strikeout() {
                     let span_w = if cell.flags.is_wide() {
                         cell_w * 2.0
@@ -1438,19 +1442,21 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
                             .underline_color
                             .map(|c| rgb_to_cpui(c.resolve_rgb(palette, false, false, false)))
                             .unwrap_or(fg);
-                        let uy = (baseline_y + (metrics.descent * 0.45).max(1.5))
-                            .min(row_y + line_h - hairline);
-                        if cell.flags.contains(CellStyleFlags::DOUBLE_UNDERLINE) {
-                            frame.rect(Rect::new(cell_x, uy - hairline * 1.5, span_w, hairline), u_color);
-                            frame.rect(Rect::new(cell_x, uy + hairline * 0.5, span_w, hairline), u_color);
-                        } else if cell.flags.contains(CellStyleFlags::DOTTED_UNDERLINE)
-                            || cell.flags.contains(CellStyleFlags::DASHED_UNDERLINE)
-                        {
-                            let dash = (cell_w * 0.45).max(2.0);
-                            frame.rect(Rect::new(cell_x, uy, dash.min(span_w), hairline), u_color);
-                        } else {
-                            frame.rect(Rect::new(cell_x, uy, span_w, hairline), u_color);
-                        }
+                        paint_cell_underline(
+                            frame,
+                            cell_x,
+                            grid_x,
+                            row_y,
+                            span_w,
+                            cell_w,
+                            line_h,
+                            baseline_y,
+                            metrics.descent,
+                            hairline,
+                            cell.flags,
+                            u_color,
+                            clip,
+                        );
                     }
                     if cell.flags.is_strikeout() {
                         let sy = baseline_y - metrics.ascent * 0.34;
@@ -1527,15 +1533,21 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
                         let span = if cell.flags.is_wide() { 2 } else { 1 };
                         let cursor_rect = Rect::new(cx, cy, cw, line_h);
                         if cell.zerowidth.is_none()
-                            && paint_powerline_or_prompt_glyph(
+                            && (paint_powerline_or_prompt_glyph(
                                 frame,
                                 cursor_rect,
                                 cell.c,
                                 tokens.cursor_text,
                                 clip,
-                            )
+                            ) || paint_tui_vector_glyph(
+                                frame,
+                                cursor_rect,
+                                cell.c,
+                                tokens.cursor_text,
+                                clip,
+                            ))
                         {
-                            // Native vector Powerline/prompt glyph under block cursor.
+                            // Native vector Powerline/prompt or TUI graphical glyph under block cursor.
                         } else {
                             frame.cell_char(
                                 job.mono_font,
@@ -1970,6 +1982,835 @@ pub fn paint_powerline_or_prompt_glyph(
     true
 }
 
+/// Inspect the cell at `(row, col)` for an explicit OSC 8 hyperlink with a safe URI scheme
+/// (`http://`, `https://`, `file://`, `mailto:`), expanding across contiguous cells sharing
+/// the exact same URI so the entire alias text highlights and activates cleanly.
+pub fn detect_osc8_link_at(
+    snapshot: &TerminalSnapshot,
+    row: usize,
+    col: usize,
+) -> Option<DetectedLink> {
+    if row >= snapshot.rows || col >= snapshot.cols {
+        return None;
+    }
+    let row_cells = snapshot.row_slice(row);
+    let target_cell = row_cells.get(col)?;
+    let uri = target_cell
+        .hyperlink
+        .as_deref()
+        .or_else(|| {
+            if target_cell.flags.is_spacer() && col > 0 {
+                row_cells.get(col - 1)?.hyperlink.as_deref()
+            } else {
+                None
+            }
+        })?
+        .trim();
+
+    if !is_safe_osc8_uri(uri) {
+        return None;
+    }
+
+    let cell_matches = |idx: usize| -> bool {
+        let Some(c) = row_cells.get(idx) else {
+            return false;
+        };
+        if c.hyperlink.as_deref().map(str::trim) == Some(uri) {
+            return true;
+        }
+        c.flags.is_spacer()
+            && idx > 0
+            && row_cells
+                .get(idx - 1)
+                .and_then(|prev| prev.hyperlink.as_deref().map(str::trim))
+                == Some(uri)
+    };
+
+    let mut start_col = col;
+    while start_col > 0 && cell_matches(start_col - 1) {
+        start_col -= 1;
+    }
+    let mut end_col = col + 1;
+    while end_col < row_cells.len() && cell_matches(end_col) {
+        end_col += 1;
+    }
+
+    let mut raw_text = String::with_capacity(end_col.saturating_sub(start_col));
+    for c in &row_cells[start_col..end_col] {
+        if !c.flags.is_spacer() {
+            raw_text.push(c.c);
+        }
+    }
+
+    Some(DetectedLink {
+        start_col,
+        end_col,
+        raw_text,
+        target: LinkTarget::Url(uri.to_string()),
+    })
+}
+
+fn is_safe_osc8_uri(uri: &str) -> bool {
+    let lower_prefix = |prefix: &str| {
+        uri.len() > prefix.len()
+            && uri.is_char_boundary(prefix.len())
+            && uri[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    lower_prefix("http://")
+        || lower_prefix("https://")
+        || lower_prefix("file://")
+        || lower_prefix("mailto:")
+}
+
+fn pointer_alt_held(ui: &Ui<'_>, state: &TerminalViewState) -> bool {
+    if state.test_alt_override {
+        return true;
+    }
+    if ui.input().shortcuts.iter().any(|s| s.mods.alt) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetAsyncKeyState(v_key: i32) -> i16;
+        }
+        const VK_MENU: i32 = 0x12;
+        if ui.window_focused() && (unsafe { GetAsyncKeyState(VK_MENU) } as u16 & 0x8000) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Render per-cell underline variants with global-X phase continuity across adjacent cells:
+/// solid, double, smooth sine-wave `UNDERCURL` (LSP diagnostics), `DOTTED`, and `DASHED`.
+#[allow(clippy::too_many_arguments)]
+fn paint_cell_underline(
+    frame: &mut Frame<'_>,
+    cell_x: f32,
+    grid_x: f32,
+    row_y: f32,
+    span_w: f32,
+    cell_w: f32,
+    line_h: f32,
+    baseline_y: f32,
+    descent: f32,
+    hairline: f32,
+    flags: CellStyleFlags,
+    color: Color,
+    clip: Rect,
+) {
+    let uy = (baseline_y + (descent * 0.45).max(1.5)).min(row_y + line_h - hairline);
+
+    if flags.contains(CellStyleFlags::UNDERCURL) {
+        let period = cell_w.max(6.0);
+        let amp = (descent * 0.36).clamp(1.2, 2.5);
+        let stroke_w = (hairline * 1.15).max(1.0);
+        let cy = (baseline_y + (descent * 0.54).max(1.8))
+            .min(row_y + line_h - amp - stroke_w * 0.6)
+            .max(row_y + amp + stroke_w * 0.6);
+        let cell_clip = Rect::new(cell_x, row_y, span_w, line_h).intersect(clip);
+        let start_x = cell_x - 1.0;
+        let end_x = cell_x + span_w + 1.0;
+        let steps = ((end_x - start_x) / 1.25).ceil().max(6.0) as usize;
+        let mut path = Path::new();
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = start_x + (end_x - start_x) * t;
+            let phase = ((x - grid_x) / period) * std::f32::consts::TAU;
+            let y = cy + amp * phase.sin();
+            if i == 0 {
+                path.move_to(x, y);
+            } else {
+                path.line_to(x, y);
+            }
+        }
+        frame.stroke_path(
+            &path,
+            StrokeStyle::new(stroke_w)
+                .cap(LineCap::Round)
+                .join(LineJoin::Round),
+            color,
+            cell_clip,
+        );
+    } else if flags.contains(CellStyleFlags::DOUBLE_UNDERLINE) {
+        frame.rect(
+            Rect::new(cell_x, uy - hairline * 1.5, span_w, hairline),
+            color,
+        );
+        frame.rect(
+            Rect::new(cell_x, uy + hairline * 0.5, span_w, hairline),
+            color,
+        );
+    } else if flags.contains(CellStyleFlags::DOTTED_UNDERLINE) {
+        let dot_w = (hairline * 1.45).max(1.2);
+        let step = (dot_w * 2.4).max(3.0);
+        let x_end = cell_x + span_w;
+        let first_idx = ((cell_x - grid_x) / step).floor() as i32;
+        let mut idx = first_idx;
+        loop {
+            let sx = grid_x + idx as f32 * step;
+            if sx >= x_end {
+                break;
+            }
+            let ex = (sx + dot_w).min(x_end);
+            let clipped_sx = sx.max(cell_x);
+            if ex > clipped_sx {
+                frame.rect(
+                    Rect::new(clipped_sx, uy, ex - clipped_sx, hairline.max(1.0)),
+                    color,
+                );
+            }
+            idx += 1;
+        }
+    } else if flags.contains(CellStyleFlags::DASHED_UNDERLINE) {
+        let dash_w = (cell_w * 0.55).max(3.5);
+        let step = dash_w + (cell_w * 0.35).max(2.5);
+        let x_end = cell_x + span_w;
+        let first_idx = ((cell_x - grid_x) / step).floor() as i32;
+        let mut idx = first_idx;
+        loop {
+            let sx = grid_x + idx as f32 * step;
+            if sx >= x_end {
+                break;
+            }
+            let ex = (sx + dash_w).min(x_end);
+            let clipped_sx = sx.max(cell_x);
+            if ex > clipped_sx {
+                frame.rect(
+                    Rect::new(clipped_sx, uy, ex - clipped_sx, hairline.max(1.0)),
+                    color,
+                );
+            }
+            idx += 1;
+        }
+    } else {
+        frame.rect(Rect::new(cell_x, uy, span_w, hairline), color);
+    }
+}
+
+/// Draw seamless, pixel-snapped native vector geometry for TUI graphical Unicode blocks:
+/// - **Box-Drawing (`U+2500..=U+257F`)**: light/heavy/double strokes, junctions, rounded corners,
+///   dashed lines, and diagonals, flush to cell edges even when `line_height > 1.0`.
+/// - **Block Elements (`U+2580..=U+259F`)**: 1/8..8/8 bars, halves, quadrants, and alpha shades.
+/// - **Braille Patterns (`U+2800..=U+28FF`)**: exact 2×4 dot matrices for high-FPS `btop` graphs.
+///
+/// Returns `true` if `ch` was rendered natively (skipping font fallback lookup).
+pub fn paint_tui_vector_glyph(
+    frame: &mut Frame<'_>,
+    cell_rect: Rect,
+    ch: char,
+    fg_color: Color,
+    clip: Rect,
+) -> bool {
+    let cp = ch as u32;
+    let is_box = (0x2500..=0x257F).contains(&cp);
+    let is_block = (0x2580..=0x259F).contains(&cp);
+    let is_braille = (0x2800..=0x28FF).contains(&cp);
+    if !is_box && !is_block && !is_braille {
+        return false;
+    }
+    if cell_rect.w <= 0.0 || cell_rect.h <= 0.0 {
+        return true;
+    }
+
+    let scale = frame.scale().max(0.5);
+    let x0 = snap_edge_to_pixel(cell_rect.x, scale);
+    let y0 = snap_edge_to_pixel(cell_rect.y, scale);
+    let x1 = snap_edge_to_pixel(cell_rect.right(), scale);
+    let y1 = snap_edge_to_pixel(cell_rect.bottom(), scale);
+    let w = (x1 - x0).max(1.0 / scale);
+    let h = (y1 - y0).max(1.0 / scale);
+
+    if is_block {
+        paint_block_element(frame, x0, y0, x1, y1, w, h, scale, cp, fg_color);
+        return true;
+    }
+    if is_braille {
+        paint_braille_pattern(frame, x0, y0, w, h, scale, (cp - 0x2800) as u8, fg_color);
+        return true;
+    }
+
+    paint_box_drawing(frame, x0, y0, x1, y1, w, h, scale, cp, fg_color, clip);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_block_element(
+    frame: &mut Frame<'_>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    cp: u32,
+    color: Color,
+) {
+    let xm = snap_edge_to_pixel(x0 + w * 0.5, scale);
+    let ym = snap_edge_to_pixel(y0 + h * 0.5, scale);
+    match cp {
+        // ▀ Upper half block
+        0x2580 => frame.rect(Rect::new(x0, y0, x1 - x0, (ym - y0).max(1.0 / scale)), color),
+        // ▁..▇ Lower 1/8..7/8 blocks
+        0x2581..=0x2587 => {
+            let k = (cp - 0x2580) as f32;
+            let yt = snap_edge_to_pixel(y1 - h * (k / 8.0), scale);
+            frame.rect(
+                Rect::new(x0, yt, x1 - x0, (y1 - yt).max(1.0 / scale)),
+                color,
+            );
+        }
+        // █ Full block
+        0x2588 => frame.rect(Rect::new(x0, y0, x1 - x0, y1 - y0), color),
+        // ▉..▏ Left 7/8..1/8 blocks
+        0x2589..=0x258F => {
+            let k = (8 - (cp - 0x2588)) as f32;
+            let xr = snap_edge_to_pixel(x0 + w * (k / 8.0), scale);
+            frame.rect(
+                Rect::new(x0, y0, (xr - x0).max(1.0 / scale), y1 - y0),
+                color,
+            );
+        }
+        // ▐ Right half block
+        0x2590 => frame.rect(Rect::new(xm, y0, (x1 - xm).max(1.0 / scale), y1 - y0), color),
+        // ░▒▓ Shade blocks (25%, 50%, 75%)
+        0x2591 => frame.rect(Rect::new(x0, y0, x1 - x0, y1 - y0), color.alpha(color.a * 0.25)),
+        0x2592 => frame.rect(Rect::new(x0, y0, x1 - x0, y1 - y0), color.alpha(color.a * 0.50)),
+        0x2593 => frame.rect(Rect::new(x0, y0, x1 - x0, y1 - y0), color.alpha(color.a * 0.75)),
+        // ▔ Upper 1/8 block
+        0x2594 => {
+            let yb = snap_edge_to_pixel(y0 + h / 8.0, scale);
+            frame.rect(
+                Rect::new(x0, y0, x1 - x0, (yb - y0).max(1.0 / scale)),
+                color,
+            );
+        }
+        // ▕ Right 1/8 block
+        0x2595 => {
+            let xl = snap_edge_to_pixel(x1 - w / 8.0, scale);
+            frame.rect(
+                Rect::new(xl, y0, (x1 - xl).max(1.0 / scale), y1 - y0),
+                color,
+            );
+        }
+        // ▖..▟ Quadrant blocks (bit0=UL, bit1=UR, bit2=LL, bit3=LR)
+        0x2596..=0x259F => {
+            const QUADRANTS: [u8; 10] = [
+                0b0100, // ▖ LL
+                0b1000, // ▗ LR
+                0b0001, // ▘ UL
+                0b1101, // ▙ UL|LL|LR
+                0b1001, // ▚ UL|LR
+                0b0111, // ▛ UL|UR|LL
+                0b1011, // ▜ UL|UR|LR
+                0b0010, // ▝ UR
+                0b0110, // ▞ UR|LL
+                0b1110, // ▟ UR|LL|LR
+            ];
+            let mask = QUADRANTS[(cp - 0x2596) as usize];
+            if (mask & 0b0001) != 0 {
+                frame.rect(Rect::new(x0, y0, xm - x0, ym - y0), color);
+            }
+            if (mask & 0b0010) != 0 {
+                frame.rect(Rect::new(xm, y0, x1 - xm, ym - y0), color);
+            }
+            if (mask & 0b0100) != 0 {
+                frame.rect(Rect::new(x0, ym, xm - x0, y1 - ym), color);
+            }
+            if (mask & 0b1000) != 0 {
+                frame.rect(Rect::new(xm, ym, x1 - xm, y1 - ym), color);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_braille_pattern(
+    frame: &mut Frame<'_>,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    bits: u8,
+    color: Color,
+) {
+    if bits == 0 {
+        return;
+    }
+    let cell_px_w = (w * scale).round().max(2.0);
+    let cell_px_h = (h * scale).round().max(4.0);
+    let dot_px_w = (cell_px_w * 0.34)
+        .round()
+        .clamp(1.0, (cell_px_w * 0.45).floor().max(1.0));
+    let dot_px_h = (cell_px_h * 0.17)
+        .round()
+        .clamp(1.0, (cell_px_h * 0.22).floor().max(1.0));
+    let dw = dot_px_w / scale;
+    let dh = dot_px_h / scale;
+
+    // Standard Unicode Braille 2×4 dot mapping: (bit_mask, col 0..2, row 0..4)
+    const DOTS: [(u8, u8, u8); 8] = [
+        (0x01, 0, 0),
+        (0x02, 0, 1),
+        (0x04, 0, 2),
+        (0x40, 0, 3),
+        (0x08, 1, 0),
+        (0x10, 1, 1),
+        (0x20, 1, 2),
+        (0x80, 1, 3),
+    ];
+    for (mask, c, r) in DOTS {
+        if (bits & mask) != 0 {
+            let px_cx = (c as f32 + 0.5) * cell_px_w * 0.5;
+            let px_cy = (r as f32 + 0.5) * cell_px_h * 0.25;
+            let dx = (x0 * scale + px_cx - dot_px_w * 0.5).round() / scale;
+            let dy = (y0 * scale + px_cy - dot_px_h * 0.5).round() / scale;
+            frame.rect(Rect::new(dx, dy, dw, dh), color);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoxArm {
+    None,
+    Light,
+    Heavy,
+    Double,
+}
+
+fn box_drawing_arms(cp: u32) -> Option<(BoxArm, BoxArm, BoxArm, BoxArm)> {
+    use BoxArm::{Double as D, Heavy as H, Light as L, None as N};
+    let arms = match cp {
+        0x2500 => (L, L, N, N), // ─
+        0x2501 => (H, H, N, N), // ━
+        0x2502 => (N, N, L, L), // │
+        0x2503 => (N, N, H, H), // ┃
+        0x250C => (N, L, N, L), // ┌
+        0x250D => (N, H, N, L), // ┍
+        0x250E => (N, L, N, H), // ┎
+        0x250F => (N, H, N, H), // ┏
+        0x2510 => (L, N, N, L), // ┐
+        0x2511 => (H, N, N, L), // ┑
+        0x2512 => (L, N, N, H), // ┒
+        0x2513 => (H, N, N, H), // ┓
+        0x2514 => (N, L, L, N), // └
+        0x2515 => (N, H, L, N), // ┕
+        0x2516 => (N, L, H, N), // ┖
+        0x2517 => (N, H, H, N), // ┗
+        0x2518 => (L, N, L, N), // ┘
+        0x2519 => (H, N, L, N), // ┙
+        0x251A => (L, N, H, N), // ┚
+        0x251B => (H, N, H, N), // ┛
+        0x251C => (N, L, L, L), // ├
+        0x251D => (N, H, L, L), // ┝
+        0x251E => (N, L, H, L), // ┞
+        0x251F => (N, L, L, H), // ┟
+        0x2520 => (N, L, H, H), // ┠
+        0x2521 => (N, H, H, L), // ┡
+        0x2522 => (N, H, L, H), // ┢
+        0x2523 => (N, H, H, H), // ┣
+        0x2524 => (L, N, L, L), // ┤
+        0x2525 => (H, N, L, L), // ┥
+        0x2526 => (L, N, H, L), // ┦
+        0x2527 => (L, N, L, H), // ┧
+        0x2528 => (L, N, H, H), // ┨
+        0x2529 => (H, N, H, L), // ┩
+        0x252A => (H, N, L, H), // ┪
+        0x252B => (H, N, H, H), // ┫
+        0x252C => (L, L, N, L), // ┬
+        0x252D => (H, L, N, L), // ┭
+        0x252E => (L, H, N, L), // ┮
+        0x252F => (H, H, N, L), // ┯
+        0x2530 => (L, L, N, H), // ┰
+        0x2531 => (H, L, N, H), // ┱
+        0x2532 => (L, H, N, H), // ┲
+        0x2533 => (H, H, N, H), // ┳
+        0x2534 => (L, L, L, N), // ┴
+        0x2535 => (H, L, L, N), // ┵
+        0x2536 => (L, H, L, N), // ┶
+        0x2537 => (H, H, L, N), // ┷
+        0x2538 => (L, L, H, N), // ┸
+        0x2539 => (H, L, H, N), // ┹
+        0x253A => (L, H, H, N), // ┺
+        0x253B => (H, H, H, N), // ┻
+        0x253C => (L, L, L, L), // ┼
+        0x253D => (H, L, L, L), // ┽
+        0x253E => (L, H, L, L), // ┾
+        0x253F => (H, H, L, L), // ┿
+        0x2540 => (L, L, H, L), // ╀
+        0x2541 => (L, L, L, H), // ╁
+        0x2542 => (L, L, H, H), // ╂
+        0x2543 => (H, L, H, L), // ╃
+        0x2544 => (L, H, H, L), // ╄
+        0x2545 => (H, L, L, H), // ╅
+        0x2546 => (L, H, L, H), // ╆
+        0x2547 => (H, H, H, L), // ╇
+        0x2548 => (H, H, L, H), // ╈
+        0x2549 => (H, L, H, H), // ╉
+        0x254A => (L, H, H, H), // ╊
+        0x254B => (H, H, H, H), // ╋
+        0x2550 => (D, D, N, N), // ═
+        0x2551 => (N, N, D, D), // ║
+        0x2552 => (N, D, N, L), // ╒
+        0x2553 => (N, L, N, D), // ╓
+        0x2554 => (N, D, N, D), // ╔
+        0x2555 => (D, N, N, L), // ╕
+        0x2556 => (L, N, N, D), // ╖
+        0x2557 => (D, N, N, D), // ╗
+        0x2558 => (N, D, L, N), // ╘
+        0x2559 => (N, L, D, N), // ╙
+        0x255A => (N, D, D, N), // ╚
+        0x255B => (D, N, L, N), // ╛
+        0x255C => (L, N, D, N), // ╜
+        0x255D => (D, N, D, N), // ╝
+        0x255E => (N, D, L, L), // ╞
+        0x255F => (N, L, D, D), // ╟
+        0x2560 => (N, D, D, D), // ╠
+        0x2561 => (D, N, L, L), // ╡
+        0x2562 => (L, N, D, D), // ╢
+        0x2563 => (D, N, D, D), // ╣
+        0x2564 => (D, D, N, L), // ╤
+        0x2565 => (L, L, N, D), // ╥
+        0x2566 => (D, D, N, D), // ╦
+        0x2567 => (D, D, L, N), // ╧
+        0x2568 => (L, L, D, N), // ╨
+        0x2569 => (D, D, D, N), // ╩
+        0x256A => (D, D, L, L), // ╪
+        0x256B => (L, L, D, D), // ╫
+        0x256C => (D, D, D, D), // ╬
+        0x2574 => (L, N, N, N), // ╴
+        0x2575 => (N, N, L, N), // ╵
+        0x2576 => (N, L, N, N), // ╶
+        0x2577 => (N, N, N, L), // ╷
+        0x2578 => (H, N, N, N), // ╸
+        0x2579 => (N, N, H, N), // ╹
+        0x257A => (N, H, N, N), // ╺
+        0x257B => (N, N, N, H), // ╻
+        0x257C => (L, H, N, N), // ╼
+        0x257D => (N, N, L, H), // ╽
+        0x257E => (H, L, N, N), // ╾
+        0x257F => (N, N, H, L), // ╿
+        _ => return None,
+    };
+    Some(arms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box_drawing(
+    frame: &mut Frame<'_>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    cp: u32,
+    color: Color,
+    clip: Rect,
+) {
+    let tl_px = (w * scale * 0.13).round().clamp(1.0, (2.0 * scale).max(2.0));
+    let tl = tl_px / scale;
+    let th = (tl_px * 2.0).min((w * scale * 0.36).max(tl_px + 1.0)) / scale;
+    let cx = snap_edge_to_pixel((x0 + x1) * 0.5, scale);
+    let cy = snap_edge_to_pixel((y0 + y1) * 0.5, scale);
+    let cell_clip = Rect::new(x0, y0, w, h).intersect(clip);
+
+    // 1. Rounded corners (╭ ╮ ╯ ╰): circular quarter-arc with seamless flush edge tails.
+    if matches!(cp, 0x256D..=0x2570) {
+        let r = ((x1 - cx).min(y1 - cy)).min((cx - x0).min(cy - y0)).max(1.0 / scale);
+        let k = r * BEZIER_ARC_KAPPA;
+        let mut path = Path::new();
+        match cp {
+            // ╭ right -> down
+            0x256D => {
+                path.move_to(x1, cy)
+                    .line_to(cx + r, cy)
+                    .cubic_to(cx + r - k, cy, cx, cy + r - k, cx, cy + r)
+                    .line_to(cx, y1);
+            }
+            // ╮ left -> down
+            0x256E => {
+                path.move_to(x0, cy)
+                    .line_to(cx - r, cy)
+                    .cubic_to(cx - r + k, cy, cx, cy + r - k, cx, cy + r)
+                    .line_to(cx, y1);
+            }
+            // ╯ left -> up
+            0x256F => {
+                path.move_to(x0, cy)
+                    .line_to(cx - r, cy)
+                    .cubic_to(cx - r + k, cy, cx, cy - r + k, cx, cy - r)
+                    .line_to(cx, y0);
+            }
+            // ╰ right -> up
+            0x2570 => {
+                path.move_to(x1, cy)
+                    .line_to(cx + r, cy)
+                    .cubic_to(cx + r - k, cy, cx, cy - r + k, cx, cy - r)
+                    .line_to(cx, y0);
+            }
+            _ => {}
+        }
+        frame.stroke_path(
+            &path,
+            StrokeStyle::new(tl).cap(LineCap::Butt).join(LineJoin::Round),
+            color,
+            cell_clip,
+        );
+        return;
+    }
+
+    // 2. Diagonals (╱ ╲ ╳)
+    if matches!(cp, 0x2571..=0x2573) {
+        let mut path = Path::new();
+        if cp == 0x2571 || cp == 0x2573 {
+            path.move_to(x0, y1).line_to(x1, y0);
+        }
+        if cp == 0x2572 || cp == 0x2573 {
+            path.move_to(x0, y0).line_to(x1, y1);
+        }
+        frame.stroke_path(
+            &path,
+            StrokeStyle::new(tl).cap(LineCap::Butt),
+            color,
+            cell_clip,
+        );
+        return;
+    }
+
+    // 3. Dashed box lines (┄┅┆┇┈┉┊┋╌╍╎╏)
+    let dashed = match cp {
+        0x2504 => Some((true, 3usize, tl)),
+        0x2505 => Some((true, 3, th)),
+        0x2506 => Some((false, 3, tl)),
+        0x2507 => Some((false, 3, th)),
+        0x2508 => Some((true, 4, tl)),
+        0x2509 => Some((true, 4, th)),
+        0x250A => Some((false, 4, tl)),
+        0x250B => Some((false, 4, th)),
+        0x254C => Some((true, 2, tl)),
+        0x254D => Some((true, 2, th)),
+        0x254E => Some((false, 2, tl)),
+        0x254F => Some((false, 2, th)),
+        _ => None,
+    };
+    if let Some((horiz, count, thick)) = dashed {
+        let half = thick * 0.5;
+        if horiz {
+            let seg = w / count as f32;
+            let dash = (seg * 0.62).max(1.0 / scale);
+            let sy = snap_edge_to_pixel(cy - half, scale);
+            for i in 0..count {
+                let dx = snap_edge_to_pixel(x0 + i as f32 * seg, scale);
+                let ex = snap_edge_to_pixel(dx + dash, scale).min(x1);
+                if ex > dx {
+                    frame.rect(Rect::new(dx, sy, ex - dx, thick), color);
+                }
+            }
+        } else {
+            let seg = h / count as f32;
+            let dash = (seg * 0.62).max(1.0 / scale);
+            let sx = snap_edge_to_pixel(cx - half, scale);
+            for i in 0..count {
+                let dy = snap_edge_to_pixel(y0 + i as f32 * seg, scale);
+                let ey = snap_edge_to_pixel(dy + dash, scale).min(y1);
+                if ey > dy {
+                    frame.rect(Rect::new(sx, dy, thick, ey - dy), color);
+                }
+            }
+        }
+        return;
+    }
+
+    // 4. All solid Light / Heavy / Double arms & junctions via exact 4-arm model.
+    let Some((left, right, up, down)) = box_drawing_arms(cp) else {
+        return;
+    };
+
+    let arm_thick = |a: BoxArm| match a {
+        BoxArm::Heavy => th,
+        BoxArm::Light | BoxArm::Double => tl,
+        BoxArm::None => 0.0,
+    };
+    let max_v_half = arm_thick(up).max(arm_thick(down)) * 0.5;
+    let max_h_half = arm_thick(left).max(arm_thick(right)) * 0.5;
+
+    let d_off_px = ((tl_px * 1.5).round()).max(2.0).min((w * scale * 0.28).floor().max(1.5));
+    let d_off = d_off_px / scale;
+    let half_tl = tl * 0.5;
+
+    let h_rect = |frame: &mut Frame<'_>, sx: f32, ex: f32, center_y: f32, thick: f32| {
+        if ex > sx {
+            let ry = snap_edge_to_pixel(center_y - thick * 0.5, scale);
+            frame.rect(Rect::new(sx, ry, ex - sx, thick), color);
+        }
+    };
+    let v_rect = |frame: &mut Frame<'_>, center_x: f32, sy: f32, ey: f32, thick: f32| {
+        if ey > sy {
+            let rx = snap_edge_to_pixel(center_x - thick * 0.5, scale);
+            frame.rect(Rect::new(rx, sy, thick, ey - sy), color);
+        }
+    };
+
+    // Left arm
+    match left {
+        BoxArm::Light | BoxArm::Heavy => {
+            let t = arm_thick(left);
+            let ex = if up == BoxArm::Double || down == BoxArm::Double {
+                cx - d_off + half_tl
+            } else if right != BoxArm::None {
+                cx
+            } else {
+                cx + max_v_half.max(t * 0.5)
+            };
+            h_rect(frame, x0, ex, cy, t);
+        }
+        BoxArm::Double => {
+            let top_ex = if up == BoxArm::Double {
+                cx - d_off + half_tl
+            } else if right == BoxArm::None && down == BoxArm::Double {
+                cx + d_off + half_tl
+            } else if right == BoxArm::None {
+                cx + max_v_half.max(half_tl)
+            } else {
+                cx
+            };
+            let bot_ex = if down == BoxArm::Double {
+                cx - d_off + half_tl
+            } else if right == BoxArm::None && up == BoxArm::Double {
+                cx + d_off + half_tl
+            } else if right == BoxArm::None {
+                cx + max_v_half.max(half_tl)
+            } else {
+                cx
+            };
+            h_rect(frame, x0, top_ex, cy - d_off, tl);
+            h_rect(frame, x0, bot_ex, cy + d_off, tl);
+        }
+        BoxArm::None => {}
+    }
+
+    // Right arm
+    match right {
+        BoxArm::Light | BoxArm::Heavy => {
+            let t = arm_thick(right);
+            let sx = if up == BoxArm::Double || down == BoxArm::Double {
+                cx + d_off - half_tl
+            } else if left != BoxArm::None {
+                cx
+            } else {
+                cx - max_v_half.max(t * 0.5)
+            };
+            h_rect(frame, sx, x1, cy, t);
+        }
+        BoxArm::Double => {
+            let top_sx = if up == BoxArm::Double {
+                cx + d_off - half_tl
+            } else if left == BoxArm::None && down == BoxArm::Double {
+                cx - d_off - half_tl
+            } else if left == BoxArm::None {
+                cx - max_v_half.max(half_tl)
+            } else {
+                cx
+            };
+            let bot_sx = if down == BoxArm::Double {
+                cx + d_off - half_tl
+            } else if left == BoxArm::None && up == BoxArm::Double {
+                cx - d_off - half_tl
+            } else if left == BoxArm::None {
+                cx - max_v_half.max(half_tl)
+            } else {
+                cx
+            };
+            h_rect(frame, top_sx, x1, cy - d_off, tl);
+            h_rect(frame, bot_sx, x1, cy + d_off, tl);
+        }
+        BoxArm::None => {}
+    }
+
+    // Up arm
+    match up {
+        BoxArm::Light | BoxArm::Heavy => {
+            let t = arm_thick(up);
+            let ey = if left == BoxArm::Double || right == BoxArm::Double {
+                cy - d_off + half_tl
+            } else if down != BoxArm::None {
+                cy
+            } else {
+                cy + max_h_half.max(t * 0.5)
+            };
+            v_rect(frame, cx, y0, ey, t);
+        }
+        BoxArm::Double => {
+            let left_ey = if left == BoxArm::Double {
+                cy - d_off + half_tl
+            } else if down == BoxArm::None && right == BoxArm::Double {
+                cy + d_off + half_tl
+            } else if down == BoxArm::None {
+                cy + max_h_half.max(half_tl)
+            } else {
+                cy
+            };
+            let right_ey = if right == BoxArm::Double {
+                cy - d_off + half_tl
+            } else if down == BoxArm::None && left == BoxArm::Double {
+                cy + d_off + half_tl
+            } else if down == BoxArm::None {
+                cy + max_h_half.max(half_tl)
+            } else {
+                cy
+            };
+            v_rect(frame, cx - d_off, y0, left_ey, tl);
+            v_rect(frame, cx + d_off, y0, right_ey, tl);
+        }
+        BoxArm::None => {}
+    }
+
+    // Down arm
+    match down {
+        BoxArm::Light | BoxArm::Heavy => {
+            let t = arm_thick(down);
+            let sy = if left == BoxArm::Double || right == BoxArm::Double {
+                cy + d_off - half_tl
+            } else if up != BoxArm::None {
+                cy
+            } else {
+                cy - max_h_half.max(t * 0.5)
+            };
+            v_rect(frame, cx, sy, y1, t);
+        }
+        BoxArm::Double => {
+            let left_sy = if left == BoxArm::Double {
+                cy + d_off - half_tl
+            } else if up == BoxArm::None && right == BoxArm::Double {
+                cy - d_off - half_tl
+            } else if up == BoxArm::None {
+                cy - max_h_half.max(half_tl)
+            } else {
+                cy
+            };
+            let right_sy = if right == BoxArm::Double {
+                cy + d_off - half_tl
+            } else if up == BoxArm::None && left == BoxArm::Double {
+                cy - d_off - half_tl
+            } else if up == BoxArm::None {
+                cy - max_h_half.max(half_tl)
+            } else {
+                cy
+            };
+            v_rect(frame, cx - d_off, left_sy, y1, tl);
+            v_rect(frame, cx + d_off, right_sy, y1, tl);
+        }
+        BoxArm::None => {}
+    }
+}
+
 #[inline]
 fn round_half_up_i32(v: f32) -> i32 {
     let floor = v.floor();
@@ -2042,7 +2883,6 @@ fn try_blit_pre_tinted_opaque_wallpaper(
     frame.pixels(wp.origin_logical, wp.width_px, wp.height_px, &wp.rgba, rect);
     true
 }
-
 /// Blit the aligned sub-rectangle of `wp.rgba` covering `rect` relative to `wp.origin_logical`,
 /// then overlay `wp.tint` for guaranteed text legibility in both dark and light themes.
 fn blit_wallpaper_backdrop(

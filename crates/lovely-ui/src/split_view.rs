@@ -3,6 +3,7 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cpui::{CursorIcon, Rect, Sizing, Ui};
 use lovely_config::{CursorStyle, ThemePalette};
@@ -67,7 +68,7 @@ pub fn render_split_tree<S>(
     sessions: &HashMap<PaneId, S>,
     view_states: &mut HashMap<PaneId, TerminalViewState>,
     tokens: &UiTokens,
-    palette: &ThemePalette,
+    palette: &Arc<ThemePalette>,
     cursor_style: CursorStyle,
     input_blocked: bool,
 ) -> SplitPaneRenderResult
@@ -106,7 +107,7 @@ pub fn render_split_tree_with_wallpaper<S>(
     sessions: &HashMap<PaneId, S>,
     view_states: &mut HashMap<PaneId, TerminalViewState>,
     tokens: &UiTokens,
-    palette: &ThemePalette,
+    palette: &Arc<ThemePalette>,
     cursor_style: CursorStyle,
     input_blocked: bool,
     wallpaper: Option<&WallpaperBackdrop>,
@@ -177,7 +178,7 @@ fn render_node_rec<S>(
     sessions: &HashMap<PaneId, S>,
     view_states: &mut HashMap<PaneId, TerminalViewState>,
     tokens: &UiTokens,
-    palette: &ThemePalette,
+    palette: &Arc<ThemePalette>,
     cursor_style: CursorStyle,
     input_blocked: bool,
     wallpaper: Option<&WallpaperBackdrop>,
@@ -424,7 +425,7 @@ fn render_leaf_pane<S>(
     sessions: &HashMap<PaneId, S>,
     view_states: &mut HashMap<PaneId, TerminalViewState>,
     tokens: &UiTokens,
-    palette: &ThemePalette,
+    palette: &Arc<ThemePalette>,
     cursor_style: CursorStyle,
     input_blocked: bool,
     wallpaper: Option<&WallpaperBackdrop>,

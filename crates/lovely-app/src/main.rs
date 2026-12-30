@@ -3,7 +3,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::OpenOptions;
-use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -11,13 +10,14 @@ use anyhow::{Context, Result};
 use cpui::{Locale, MotionEffect, Options};
 use lovely_config::{AppPaths, ConfigManager};
 use lovely_term::sync_prompt_env_file;
-use lovely_ui::app::LovelyApp;
+use lovely_ui::app::{LovelyApp, parse_launch_args};
 use lovely_ui::{UiTokens, build_font_set_for};
 use lovely_win::{
     ComHandoffOutcome, ComServerRegistration, HandoffPipeServer, IncomingHandoff,
     SingleInstanceGuard, SingleInstanceOutcome, app_icon_bitmap, default_handoff_pipe_name,
     discover_shells, effective_app_id, forward_handoff_to_pipe, is_com_handoff_invocation,
-    is_current_process_elevated, parse_ssh_config, run_com_handoff_entrypoint,
+    is_current_process_elevated, launch_elevated_self, parse_ssh_config,
+    run_com_handoff_entrypoint,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -41,24 +41,13 @@ fn init_logging(paths: &AppPaths) {
     }
 }
 
-fn parse_cli_initial_cwd() -> Option<String> {
-    std::env::args().skip(1).find_map(|arg| {
-        let p = Path::new(&arg);
-        if p.is_dir() {
-            Some(arg)
-        } else {
-            None
-        }
-    })
-}
-
 fn main() -> Result<()> {
     let paths = AppPaths::resolve();
     init_logging(&paths);
 
     // 1. Intercept COM Default Terminal activation (`--com-handoff` / `-Embedding`) BEFORE
-    //    `SingleInstanceGuard::acquire_default()` so COM servers serve `EstablishPtyHandoff`
-    //    instead of exiting early.
+    //    `--elevate` and `SingleInstanceGuard::acquire(...)` so COM servers serve
+    //    `EstablishPtyHandoff` instead of exiting early.
     let mut initial_handoff: Option<IncomingHandoff> = None;
     let mut com_guard: Option<ComServerRegistration> = None;
     if is_com_handoff_invocation(std::env::args()) {
@@ -80,7 +69,19 @@ fn main() -> Result<()> {
         }
     }
 
-    // 2. Enforce single running instance per elevation level (`effective_app_id()` isolates
+    // 2. Parse CLI arguments (`--elevate`, `--cwd`, `-d`, `--startingDirectory`, or bare dir).
+    //    When `--elevate` is passed from Explorer's admin context menu while not yet elevated,
+    //    relaunch via Win32 `ShellExecuteW(..., "runas", ...)` with zero flash and exit cleanly.
+    let launch_args = parse_launch_args(std::env::args());
+    if launch_args.elevate && !is_current_process_elevated() {
+        let elev_cwd = launch_args.cwd.as_deref().filter(|p| p.is_dir());
+        if let Err(err) = launch_elevated_self(elev_cwd) {
+            tracing::warn!(error = %err, "elevated relaunch cancelled or failed");
+        }
+        return Ok(());
+    }
+
+    // 3. Enforce single running instance per elevation level (`effective_app_id()` isolates
     //    elevated vs standard instances); secondary launches hand CLI args/CWD (or raced
     //    cold-start COM handoffs) to primary and exit cleanly.
     let app_id = effective_app_id();
@@ -130,7 +131,10 @@ fn main() -> Result<()> {
     }
 
     let discovered_ssh = parse_ssh_config();
-    let initial_cwd = parse_cli_initial_cwd();
+    let initial_cwd = launch_args
+        .cwd
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned());
 
     let cfg = config_mgr.config().clone();
     let tokens = UiTokens::from_config(&cfg);

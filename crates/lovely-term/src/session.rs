@@ -45,6 +45,15 @@ use crate::split::PaneId;
 const MIN_COLS: usize = 2;
 const MIN_ROWS: usize = 1;
 
+/// Maximum bytes coalesced into a single VTE advance / revision bump during high-frequency bursts.
+const PTY_COALESCE_MAX_BYTES: usize = 64 * 1024;
+/// Maximum micro-window waited for follow-up chunks during active large bursts.
+const PTY_COALESCE_MAX_WINDOW: Duration = Duration::from_millis(2);
+/// Chunk size above which PTY output is treated as a burst frame rather than an interactive echo.
+const PTY_BURST_THRESHOLD: usize = 4096;
+/// Individual blocking `Read::read` chunk size (reduces splitting on multi-kilobyte TUI frames).
+const PTY_READ_CHUNK_BYTES: usize = 16 * 1024;
+
 /// Default dimensions used when an externally handed-off ConPTY omits initial rows/cols (`0`).
 #[cfg(windows)]
 const DEFAULT_HANDOFF_COLS: u16 = 120;
@@ -205,36 +214,42 @@ struct SessionSharedMeta {
 struct SessionEventListener {
     pane_id: PaneId,
     writer_tx: Option<mpsc::Sender<WriterMsg>>,
+    headless_written: Option<Arc<Mutex<Vec<u8>>>>,
     meta: SessionSharedMeta,
+}
+
+impl SessionEventListener {
+    fn reply_to_pty(&self, bytes: Vec<u8>) {
+        if let Some(ref tx) = self.writer_tx {
+            let _ = tx.send(WriterMsg::Bytes(bytes));
+        } else if let Some(ref buf) = self.headless_written {
+            buf.lock().extend_from_slice(&bytes);
+        }
+    }
 }
 
 impl EventListener for SessionEventListener {
     fn send_event(&self, event: AlacrittyEvent) {
         match event {
             AlacrittyEvent::PtyWrite(text) => {
-                // Mandatory on Windows ConPTY (`PSUEDOCONSOLE_INHERIT_CURSOR` emits `\x1b[6n`).
-                if let Some(ref tx) = self.writer_tx {
-                    let _ = tx.send(WriterMsg::Bytes(text.into_bytes()));
-                }
+                // Mandatory on Windows ConPTY (`PSUEDOCONSOLE_INHERIT_CURSOR` emits `\x1b[6n`,
+                // Kitty keyboard protocol emits `\x1b[?{flags}u`).
+                self.reply_to_pty(text.into_bytes());
             }
             AlacrittyEvent::ColorRequest(index, formatter) => {
-                if let Some(ref tx) = self.writer_tx {
-                    let theme = self.meta.theme.read();
-                    let rgb = resolve_theme_color_index(&theme, index);
-                    let reply = formatter(VteRgb {
-                        r: rgb.r,
-                        g: rgb.g,
-                        b: rgb.b,
-                    });
-                    let _ = tx.send(WriterMsg::Bytes(reply.into_bytes()));
-                }
+                let theme = self.meta.theme.read();
+                let rgb = resolve_theme_color_index(&theme, index);
+                let reply = formatter(VteRgb {
+                    r: rgb.r,
+                    g: rgb.g,
+                    b: rgb.b,
+                });
+                self.reply_to_pty(reply.into_bytes());
             }
             AlacrittyEvent::TextAreaSizeRequest(formatter) => {
-                if let Some(ref tx) = self.writer_tx {
-                    let ws = *self.meta.window_size.read();
-                    let reply = formatter(ws);
-                    let _ = tx.send(WriterMsg::Bytes(reply.into_bytes()));
-                }
+                let ws = *self.meta.window_size.read();
+                let reply = formatter(ws);
+                self.reply_to_pty(reply.into_bytes());
             }
             AlacrittyEvent::Title(title) => {
                 *self.meta.title.write() = Some(title.clone());
@@ -562,7 +577,7 @@ impl TerminalSession {
             options,
             initial_title,
             None,
-            Box::new(term_out_read),
+            PtyReadSource::PeekablePipe(term_out_read),
             Box::new(term_in_write),
             backend,
             exit_monitor,
@@ -630,7 +645,7 @@ impl TerminalSession {
             options,
             None,
             launch.cwd,
-            reader,
+            PtyReadSource::Blocking(reader),
             writer,
             backend,
             exit_monitor,
@@ -645,7 +660,7 @@ impl TerminalSession {
         options: SessionOptions,
         initial_title: Option<String>,
         initial_cwd: Option<String>,
-        reader: Box<dyn Read + Send>,
+        reader: PtyReadSource,
         writer: Box<dyn Write + Send>,
         backend: LivePtyBackend,
         exit_monitor: PtyExitMonitor,
@@ -674,6 +689,7 @@ impl TerminalSession {
         let listener = SessionEventListener {
             pane_id,
             writer_tx: Some(writer_tx.clone()),
+            headless_written: None,
             meta: meta.clone(),
         };
 
@@ -771,9 +787,11 @@ impl TerminalSession {
             pending_events: Arc::new(Mutex::new(Vec::new())),
         };
 
+        let headless_written = Arc::new(Mutex::new(Vec::new()));
         let listener = SessionEventListener {
             pane_id,
             writer_tx: None,
+            headless_written: Some(Arc::clone(&headless_written)),
             meta: meta.clone(),
         };
 
@@ -802,7 +820,7 @@ impl TerminalSession {
             revision: Arc::new(AtomicU64::new(1)),
             exited: Arc::new(AtomicBool::new(false)),
             exit_code: Arc::new(Mutex::new(None)),
-            headless_written: Arc::new(Mutex::new(Vec::new())),
+            headless_written,
         }
     }
 
@@ -843,6 +861,18 @@ impl TerminalSession {
                 cb(ev);
             }
         }
+    }
+
+    /// Returns `true` when `DEC Mode 2026` (`CSI ? 2026 h`) synchronized output is actively
+    /// buffering bytes awaiting `CSI ? 2026 l` or the 150 ms safety flush deadline.
+    pub fn has_pending_sync_update(&self) -> bool {
+        self.sync_flush_deadline().is_some()
+    }
+
+    /// Returns the `Instant` deadline at which an unclosed `DEC Mode 2026` synchronized update
+    /// should be flushed via [`Self::flush_sync_timeout`], or `None` if inactive.
+    pub fn sync_flush_deadline(&self) -> Option<Instant> {
+        self.inner.lock().processor.sync_timeout().sync_timeout()
     }
 
     /// Flush buffered `CSI ? 2026 h` synchronized-update bytes if the 150 ms deadline expired.
@@ -1536,10 +1566,16 @@ fn run_pty_writer(
     signal.mark_closed();
 }
 
+enum PtyReadSource {
+    Blocking(Box<dyn Read + Send>),
+    #[cfg(windows)]
+    PeekablePipe(std::fs::File),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pty_reader(
     pane_id: PaneId,
-    mut reader: Box<dyn Read + Send>,
+    source: PtyReadSource,
     mut exit_monitor: PtyExitMonitor,
     inner: Arc<Mutex<SessionInner>>,
     meta: SessionSharedMeta,
@@ -1548,18 +1584,119 @@ fn run_pty_reader(
     exit_code_slot: Arc<Mutex<Option<u32>>>,
     wakeup_cb: TermWakeupCallback,
 ) {
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let events = process_pty_chunk(pane_id, &buf[..n], &inner, &meta, &revision);
+    match source {
+        #[cfg(windows)]
+        PtyReadSource::PeekablePipe(mut file) => {
+            let mut batch = Vec::with_capacity(PTY_COALESCE_MAX_BYTES);
+            let mut scratch = vec![0u8; PTY_READ_CHUNK_BYTES];
+            loop {
+                batch.clear();
+                let first_n = match file.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                batch.extend_from_slice(&scratch[..first_n]);
+
+                // Non-blocking drain of any bytes already waiting in the Windows pipe buffer
+                // (0 ms delay for interactive echoes; up to 2 ms / 64 KiB coalescing for bursts).
+                let start = Instant::now();
+                let burst_mode = first_n >= PTY_BURST_THRESHOLD;
+                while batch.len() < PTY_COALESCE_MAX_BYTES {
+                    let avail = peek_named_pipe_available(&file);
+                    if avail > 0 {
+                        let to_read = (avail as usize)
+                            .min(PTY_COALESCE_MAX_BYTES - batch.len())
+                            .min(scratch.len());
+                        match file.read(&mut scratch[..to_read]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                batch.extend_from_slice(&scratch[..n]);
+                                if start.elapsed() >= PTY_COALESCE_MAX_WINDOW {
+                                    break;
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    } else if burst_mode && start.elapsed() < PTY_COALESCE_MAX_WINDOW {
+                        thread::sleep(Duration::from_micros(250));
+                    } else {
+                        break;
+                    }
+                }
+
+                let events = process_pty_chunk(pane_id, &batch, &inner, &meta, &revision);
                 for ev in events {
                     wakeup_cb(ev);
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+        }
+        PtyReadSource::Blocking(mut reader) => {
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
+            let pump_join = thread::Builder::new()
+                .name(format!("lovely-pty-pump-{}", &pane_id.0.to_string()[..8]))
+                .spawn(move || {
+                    let mut scratch = vec![0u8; PTY_READ_CHUNK_BYTES];
+                    loop {
+                        match reader.read(&mut scratch) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx.send(scratch[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+
+            if let Some(pump) = pump_join {
+                let mut batch = Vec::with_capacity(PTY_COALESCE_MAX_BYTES);
+                while let Ok(first) = rx.recv() {
+                    let first_len = first.len();
+                    batch.clear();
+                    batch.extend_from_slice(&first);
+
+                    let start = Instant::now();
+                    let burst_mode = first_len >= PTY_BURST_THRESHOLD;
+                    while batch.len() < PTY_COALESCE_MAX_BYTES {
+                        match rx.try_recv() {
+                            Ok(more) => {
+                                batch.extend_from_slice(&more);
+                                if start.elapsed() >= PTY_COALESCE_MAX_WINDOW {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                if burst_mode {
+                                    let Some(rem) =
+                                        PTY_COALESCE_MAX_WINDOW.checked_sub(start.elapsed())
+                                    else {
+                                        break;
+                                    };
+                                    match rx.recv_timeout(rem) {
+                                        Ok(more) => batch.extend_from_slice(&more),
+                                        Err(_) => break,
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    }
+
+                    let events = process_pty_chunk(pane_id, &batch, &inner, &meta, &revision);
+                    for ev in events {
+                        wakeup_cb(ev);
+                    }
+                }
+                let _ = pump.join();
+            }
         }
     }
 
@@ -1572,6 +1709,31 @@ fn run_pty_reader(
         pane_id,
         exit_code: code,
     });
+}
+
+#[cfg(windows)]
+fn peek_named_pipe_available(file: &std::fs::File) -> u32 {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let raw = file.as_raw_handle() as HANDLE;
+    if raw.is_null() {
+        return 0;
+    }
+    let mut avail: u32 = 0;
+    // SAFETY: `raw` is an open owned Windows pipe handle; `avail` is a valid writable `u32`.
+    let ok = unsafe {
+        PeekNamedPipe(
+            raw,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 { avail } else { 0 }
 }
 
 #[cfg(windows)]
@@ -1784,7 +1946,7 @@ fn to_alacritty_config(options: &SessionOptions) -> AlacrittyConfig {
         },
         vi_mode_cursor_style: None,
         semantic_escape_chars: options.semantic_escape_chars.clone(),
-        kitty_keyboard: false,
+        kitty_keyboard: true,
         osc52: Osc52::OnlyCopy,
     }
 }

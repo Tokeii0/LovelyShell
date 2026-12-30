@@ -37,10 +37,11 @@ use lovely_win::{
     TrayEvent, TrayManager, UpdateCheckOutcome, UpdateDownloadEvent,
     apply_staged_update_and_relaunch, apply_window_appearance, check_latest_release_async,
     download_and_verify_async, effective_app_id, extract_hwnd, is_com_handoff_invocation,
-    open_file_in_editor, open_url_or_path, open_windows_default_terminal_settings,
-    query_default_terminal_status, register_sparse_package, replace_winx_menu,
-    restore_default_terminal, restore_winx_menu, reveal_in_explorer, set_as_default_terminal,
-    toggle_window_visibility, unregister_sparse_package,
+    open_file_in_editor, open_url_or_path, open_windows_app_execution_aliases_settings,
+    open_windows_default_terminal_settings, query_default_terminal_status, register_context_menu,
+    register_sparse_package, restore_default_terminal, reveal_in_explorer,
+    sanitize_explorer_dir_arg, set_as_default_terminal, toggle_window_visibility,
+    unregister_context_menu, unregister_sparse_package,
 };
 use uuid::Uuid;
 
@@ -173,7 +174,7 @@ pub struct LovelyApp {
     is_headless: bool,
     config_mgr: Option<ConfigManager>,
     config: AppConfig,
-    palette: ThemePalette,
+    palette: Arc<ThemePalette>,
     tokens: UiTokens,
     keymap: KeybindingMap,
     config_rx: Option<mpsc::Receiver<ConfigEvent>>,
@@ -283,7 +284,7 @@ impl LovelyApp {
     ) -> Self {
         let paths = config_mgr.paths().clone();
         let config = config_mgr.config().clone();
-        let palette = config.theme();
+        let palette = Arc::new(config.theme());
         let tokens = UiTokens::from_config(&config);
         let keymap = config.keybinding_map();
 
@@ -468,7 +469,7 @@ impl LovelyApp {
         }
         config.sanitize();
 
-        let palette = config.theme();
+        let palette = Arc::new(config.theme());
         let tokens = UiTokens::from_config(&config);
         let keymap = config.keybinding_map();
         let mut settings_state = SettingsState::new(&config);
@@ -746,6 +747,22 @@ impl LovelyApp {
         }
     }
 
+    /// Return bytes written to the active headless pane (used by integration tests).
+    pub fn active_pane_take_headless_written(&self) -> Vec<u8> {
+        self.active_pane_id()
+            .and_then(|pid| self.sessions.get(&pid))
+            .map(|s| s.take_headless_written())
+            .unwrap_or_default()
+    }
+
+    /// Mutate terminal settings directly in headless integration tests & screenshot harnesses.
+    pub fn set_terminal_config(&mut self, f: impl FnOnce(&mut lovely_config::TerminalConfig)) {
+        let mut cfg = self.config.clone();
+        f(&mut cfg.terminal);
+        self.apply_config_update(cfg, false);
+        self.settings_state.draft.terminal = self.config.terminal.clone();
+    }
+
     /// Return recent visible lines from the active terminal pane (used by integration tests).
     pub fn active_pane_recent_text(&self, max_lines: usize) -> String {
         self.active_pane_id()
@@ -991,7 +1008,7 @@ impl LovelyApp {
             cursor_style: self.config.terminal.cursor_style,
             cursor_blink: self.config.terminal.cursor_blink,
             semantic_escape_chars: self.config.terminal.word_separators.clone(),
-            theme: self.palette.clone(),
+            theme: (*self.palette).clone(),
             log_highlights: self.config.log_highlights.clone(),
             log_highlight_enabled: self.config.terminal.log_highlight_enabled,
             cell_pixel_width: 8,
@@ -1551,7 +1568,7 @@ impl LovelyApp {
 
         new_cfg.sanitize();
         self.config = new_cfg;
-        self.palette = self.config.theme();
+        self.palette = Arc::new(self.config.theme());
         self.tokens = UiTokens::from_config(&self.config);
         self.keymap = self.config.keybinding_map();
         self.sync_wallpaper_cache();
@@ -2420,6 +2437,14 @@ impl LovelyApp {
                     self.settings_state.default_terminal.feedback_is_error = true;
                 }
             }
+            DefaultTerminalAction::OpenExecutionAliasesSettings => {
+                if let Err(err) = open_windows_app_execution_aliases_settings() {
+                    tracing::warn!(error = %err, "failed to open Windows execution aliases settings");
+                    self.settings_state.default_terminal.feedback =
+                        Some("无法打开执行别名设置".into());
+                    self.settings_state.default_terminal.feedback_is_error = true;
+                }
+            }
             DefaultTerminalAction::RefreshStatus => {
                 self.refresh_default_terminal_status_async();
             }
@@ -2427,8 +2452,8 @@ impl LovelyApp {
             | DefaultTerminalAction::UnregisterSparsePackage
             | DefaultTerminalAction::SetAsDefault
             | DefaultTerminalAction::RestoreDefault
-            | DefaultTerminalAction::ReplaceWinXMenu
-            | DefaultTerminalAction::RestoreWinXMenu => {
+            | DefaultTerminalAction::RegisterContextMenu
+            | DefaultTerminalAction::UnregisterContextMenu => {
                 if self.default_terminal_rx.is_some() {
                     return;
                 }
@@ -2458,14 +2483,16 @@ impl LovelyApp {
                             DefaultTerminalAction::RestoreDefault => {
                                 restore_default_terminal().map(|()| "已恢复系统默认".to_string())
                             }
-                            DefaultTerminalAction::ReplaceWinXMenu => std::env::current_exe()
+                            DefaultTerminalAction::RegisterContextMenu => std::env::current_exe()
                                 .map_err(lovely_win::WinError::Io)
-                                .and_then(|exe| replace_winx_menu(&exe))
-                                .map(|()| "已替换 Win+X 菜单".to_string()),
-                            DefaultTerminalAction::RestoreWinXMenu => {
-                                restore_winx_menu().map(|()| "已恢复 Win+X 菜单".to_string())
+                                .and_then(|exe| register_context_menu(&exe))
+                                .map(|()| "已添加资源管理器右键菜单".to_string()),
+                            DefaultTerminalAction::UnregisterContextMenu => {
+                                unregister_context_menu()
+                                    .map(|()| "已移除资源管理器右键菜单".to_string())
                             }
                             DefaultTerminalAction::OpenWindowsSettings
+                            | DefaultTerminalAction::OpenExecutionAliasesSettings
                             | DefaultTerminalAction::RefreshStatus => Ok(String::new()),
                         };
 
@@ -2511,7 +2538,7 @@ impl LovelyApp {
                         sparse_package_registered: res.status.sparse_package_registered,
                         com_registry_registered: res.status.com_registry_registered,
                         is_active_default: res.status.is_active_default,
-                        winx_replaced: res.status.winx_replaced,
+                        context_menu_registered: res.status.context_menu_registered,
                         busy: false,
                         feedback: res.feedback,
                         feedback_is_error: res.is_error,
@@ -2947,7 +2974,21 @@ impl LovelyApp {
     // Action handlers (global shortcuts, titlebar, sidebar, split, pane, overlays)
     // -----------------------------------------------------------------------
 
-    fn handle_global_shortcuts(&mut self, ui: &mut Ui<'_>) -> bool {
+    fn active_pane_alt_screen(&mut self) -> bool {
+        let Some(pid) = self.active_pane_id() else {
+            return false;
+        };
+        let Some(session) = self.sessions.get(&pid) else {
+            return false;
+        };
+        if let Some(vs) = self.view_states.get_mut(&pid) {
+            vs.get_or_refresh_snapshot(session).mode.alt_screen
+        } else {
+            session.snapshot().mode.alt_screen
+        }
+    }
+
+    fn handle_global_shortcuts(&mut self, ui: &mut Ui<'_>, active_alt_screen: bool) -> bool {
         let shortcuts: Vec<Shortcut> = ui.input().shortcuts.clone();
         if shortcuts.is_empty() {
             return false;
@@ -2975,6 +3016,16 @@ impl LovelyApp {
                 session.clear_selection();
                 self.show_toast("已复制", ToastTone::Success);
                 return true;
+            }
+
+            // Full-screen Alt-Screen TUI passthrough: hand single-Ctrl & Alt+Arrow shortcuts
+            // directly to tmux/nvim/lazygit/fzf/AI CLIs while keeping Ctrl+Shift+* & Ctrl+,.
+            if !overlay_open
+                && active_alt_screen
+                && self.config.terminal.tui_passthrough_shortcuts
+                && should_passthrough_shortcut_in_alt_screen(sc)
+            {
+                continue;
             }
 
             let Some(chord) = cpui_shortcut_to_chord(sc) else {
@@ -4039,26 +4090,12 @@ impl App for LovelyApp {
                         app.focus_window_with_token(Window::MAIN, act.activation_token.as_deref());
                         continue;
                     }
-                    let cwd_arg = act
-                        .args
-                        .iter()
-                        .skip(1)
-                        .find_map(|a| {
-                            let s = a.to_string_lossy();
-                            let p = Path::new(s.as_ref());
-                            if p.is_dir() {
-                                Some(s.into_owned())
-                            } else {
-                                None
-                            }
-                        })
-                        .or_else(|| {
-                            if act.cwd.is_dir() {
-                                Some(act.cwd.to_string_lossy().into_owned())
-                            } else {
-                                None
-                            }
-                        });
+                    let parsed = parse_launch_args(&act.args);
+                    let cwd_arg = parsed
+                        .cwd
+                        .filter(|p| p.is_dir())
+                        .or_else(|| act.cwd.is_dir().then(|| act.cwd.clone()))
+                        .map(|p| p.to_string_lossy().into_owned());
                     self.spawn_tab_in_active_workspace(None, cwd_arg);
                     app.focus_window_with_token(Window::MAIN, act.activation_token.as_deref());
                 }
@@ -4179,6 +4216,28 @@ impl App for LovelyApp {
             ui.request_repaint_after(Duration::from_millis(80));
         }
 
+        // DEC Mode 2026 synchronized-output 150ms safety flush: flush expired blocks or schedule wakeup.
+        let mut earliest_sync_deadline: Option<Instant> = None;
+        for (&pid, session) in &self.sessions {
+            if session.flush_sync_timeout() {
+                if let Some(vs) = self.view_states.get_mut(&pid) {
+                    vs.bump_revision();
+                }
+                ui.request_repaint();
+            } else if let Some(deadline) = session.sync_flush_deadline() {
+                earliest_sync_deadline = Some(match earliest_sync_deadline {
+                    Some(cur) => cur.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
+        if let Some(deadline) = earliest_sync_deadline {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(16));
+            ui.request_repaint_after(wait);
+        }
+
         // Sync live runtime font changes (arbitrary Windows system fonts) before measuring layout.
         self.sync_runtime_fonts(ui);
 
@@ -4238,7 +4297,8 @@ impl App for LovelyApp {
             }
         }
 
-        let shortcut_consumed = self.handle_global_shortcuts(ui);
+        let active_alt_screen = self.active_pane_alt_screen();
+        let shortcut_consumed = self.handle_global_shortcuts(ui, active_alt_screen);
         let overlay_blocks_terminal = self.palette_state.open
             || self.settings_state.open
             || self.update_modal.open
@@ -4254,7 +4314,10 @@ impl App for LovelyApp {
         self.wallpaper_viewport_job = None;
         let (win_w, win_h) = ui.window_size();
         let scale = ui.scale_factor().max(0.5);
-        let scrim_alpha = wallpaper_scrim_alpha(wp_cfg.opacity, self.palette.is_dark);
+        let mut scrim_alpha = wallpaper_scrim_alpha(wp_cfg.opacity, self.palette.is_dark);
+        if active_alt_screen && self.config.terminal.tui_enhance_contrast {
+            scrim_alpha = (scrim_alpha.max(0.0) + 0.22).clamp(0.82, 0.94);
+        }
         let term_tint = with_alpha(self.tokens.terminal_bg, scrim_alpha);
         let transparent_tint = Color::hex(0).alpha(0.0);
 
@@ -4882,6 +4945,105 @@ fn is_raw_shell_exe_title(s: &str) -> bool {
         && matches!(lower.as_bytes()[2], b'\\' | b'/'))
         || lower.starts_with(r"\\?\");
     starts_with_win_path && (lower.contains(".exe ") || lower.contains(".exe\""))
+}
+
+/// Parsed CLI launch arguments shared between cold-start (`main.rs`) and warm single-instance
+/// activations (`SingleInstanceGuard::poll_activations`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchArgs {
+    pub elevate: bool,
+    pub cwd: Option<PathBuf>,
+}
+
+/// Parse LovelyShell CLI flags (`--elevate`, `--cwd <dir>`, `--cwd=<dir>`, `-d <dir>`,
+/// `--startingDirectory <dir>`, `--startingDirectory=<dir>`, or a bare directory path),
+/// normalizing Windows Explorer quote-swallowed paths via [`sanitize_explorer_dir_arg`].
+pub fn parse_launch_args<I, S>(args: I) -> LaunchArgs
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut out = LaunchArgs::default();
+    let mut explicit_cwd: Option<PathBuf> = None;
+    let mut positional_cwd: Option<PathBuf> = None;
+
+    let mut iter = args.into_iter().skip(1);
+    while let Some(raw_os) = iter.next() {
+        let arg = raw_os.as_ref().to_string_lossy();
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("--elevate") {
+            out.elevate = true;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("--cwd")
+            || trimmed.eq_ignore_ascii_case("-d")
+            || trimmed.eq_ignore_ascii_case("--startingDirectory")
+        {
+            if let Some(next_os) = iter.next() {
+                let next_s = next_os.as_ref().to_string_lossy();
+                let cleaned = sanitize_explorer_dir_arg(&next_s);
+                if !cleaned.as_os_str().is_empty() {
+                    explicit_cwd = Some(cleaned);
+                }
+            }
+            continue;
+        }
+        if let Some(val) = strip_prefix_ignore_ascii_case(trimmed, "--cwd=")
+            .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "--startingDirectory="))
+        {
+            let cleaned = sanitize_explorer_dir_arg(val);
+            if !cleaned.as_os_str().is_empty() {
+                explicit_cwd = Some(cleaned);
+            }
+            continue;
+        }
+        if !trimmed.starts_with('-') && positional_cwd.is_none() {
+            let cleaned = sanitize_explorer_dir_arg(trimmed);
+            if cleaned.is_dir() {
+                positional_cwd = Some(cleaned);
+            }
+        }
+    }
+
+    out.cwd = explicit_cwd.or(positional_cwd);
+    out
+}
+
+fn should_passthrough_shortcut_in_alt_screen(sc: Shortcut) -> bool {
+    // Keep Shift-modified LovelyShell shortcuts (`Ctrl+Shift+*`) and `Ctrl+,` for the host app.
+    if sc.mods.shift || sc.mods.cmd {
+        return false;
+    }
+    if sc.mods.ctrl && !sc.mods.alt {
+        return matches!(
+            sc.key,
+            CpuiKeyCode::Char(
+                'b' | 'B'
+                    | 'k'
+                    | 'K'
+                    | 'f'
+                    | 'F'
+                    | 'w'
+                    | 'W'
+                    | 't'
+                    | 'T'
+                    | '0'..='9'
+                    | '='
+                    | '+'
+                    | '-'
+            ) | CpuiKeyCode::Named(Key::Up | Key::Down)
+        );
+    }
+    if sc.mods.alt && !sc.mods.ctrl {
+        return matches!(
+            sc.key,
+            CpuiKeyCode::Named(Key::Left | Key::Right | Key::Up | Key::Down)
+        );
+    }
+    false
 }
 
 fn clean_default_terminal_error(err: &lovely_win::WinError) -> String {

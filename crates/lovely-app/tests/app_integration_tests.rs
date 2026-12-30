@@ -8,7 +8,7 @@ use cpui_test::{Harness, Role, Setup};
 use lovely_ai::{ConnectionTestResult, InlineAiMode};
 use lovely_config::{AiProvider, AppConfig, BackdropMode, PromptStyle, WallpaperFit, WallpaperScope};
 use lovely_term::{encode_pty_signal_resize, encode_pty_signal_showhide};
-use lovely_ui::app::{LovelyApp, clean_shell_osc_title};
+use lovely_ui::app::{LovelyApp, clean_shell_osc_title, parse_launch_args};
 use lovely_ui::model::{DefaultTerminalViewStatus, UpdateModalPhase};
 use lovely_ui::settings_view::FontSlot;
 use lovely_ui::wallpaper::WallpaperImage;
@@ -1133,6 +1133,205 @@ fn default_terminal_handoff_opens_new_tab_renders_vt_and_emits_resize_signal() {
 }
 
 #[test]
+fn tui_alt_screen_shortcut_passthrough_and_wallpaper_contrast_enhancement() {
+    let mut h = make_demo_harness("mist-dusk");
+    assert!(h.app.config().appearance.sidebar_visible);
+    assert!(h.app.config().terminal.tui_passthrough_shortcuts);
+    assert!(h.app.config().terminal.tui_enhance_contrast);
+
+    // 1. Focus active terminal pane, then enter Alt-Screen (`\x1b[?1049h`, e.g. tmux/nvim/btop).
+    let active_rect = h
+        .all(Role::Terminal)
+        .into_iter()
+        .min_by(|a, b| a.rect().x.total_cmp(&b.rect().x))
+        .expect("active terminal pane")
+        .rect();
+    h.click_at((
+        active_rect.x + active_rect.w * 0.5,
+        active_rect.y + active_rect.h * 0.5,
+    ));
+    h.app.feed_active_pane_bytes(b"\x1b[?1049h");
+    h.frame();
+    let _ = h.app.active_pane_take_headless_written();
+
+    // Ctrl+B passes `\x02` straight to the TUI (does NOT hide sidebar!).
+    h.shortcut(Shortcut {
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+        key: KeyCode::Char('b'),
+    });
+    assert!(
+        h.app.config().appearance.sidebar_visible,
+        "Ctrl+B must pass through to Alt-Screen TUI instead of hiding sidebar"
+    );
+    assert_eq!(h.app.active_pane_take_headless_written(), b"\x02");
+
+    // Ctrl+K passes `\x0b` straight to the TUI (does NOT open AI inline popup!).
+    h.shortcut(Shortcut {
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+        key: KeyCode::Char('k'),
+    });
+    assert!(
+        !h.app.is_ai_inline_open(),
+        "Ctrl+K must pass through to Alt-Screen TUI instead of opening AI bar"
+    );
+    assert_eq!(h.app.active_pane_take_headless_written(), b"\x0b");
+
+    // Alt+Right passes `\x1b[1;3C` straight to the TUI (does NOT switch split focus!).
+    let pane_before = h.app.active_pane_id();
+    h.shortcut(Shortcut {
+        mods: Mods {
+            alt: true,
+            ..Mods::default()
+        },
+        key: KeyCode::Named(Key::Right),
+    });
+    assert_eq!(h.app.active_pane_id(), pane_before);
+    assert_eq!(h.app.active_pane_take_headless_written(), b"\x1b[1;3C");
+
+    // Ctrl+Shift+P and Ctrl+, STILL remain reserved for LovelyShell in Alt-Screen!
+    h.shortcut(Shortcut {
+        mods: Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        },
+        key: KeyCode::Char('p'),
+    });
+    assert!(h.app.is_palette_open());
+    h.key(Key::Escape);
+    assert!(!h.app.is_palette_open());
+
+    h.shortcut(Shortcut {
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+        key: KeyCode::Char(','),
+    });
+    assert!(h.app.is_settings_open());
+    h.key(Key::Escape);
+    assert!(!h.app.is_settings_open());
+
+    // 2. Exit Alt-Screen (`\x1b[?1049l`) -> Ctrl+B immediately resumes toggling sidebar!
+    h.app.feed_active_pane_bytes(b"\x1b[?1049l");
+    h.frame();
+    h.shortcut(Shortcut {
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+        key: KeyCode::Char('b'),
+    });
+    assert!(!h.app.config().appearance.sidebar_visible);
+    h.shortcut(Shortcut {
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+        key: KeyCode::Char('b'),
+    });
+    assert!(h.app.config().appearance.sidebar_visible);
+
+    // 3. Alt-Screen wallpaper contrast enhancement: bright wallpaper scrim visibly deepens
+    //    when entering Alt-Screen and restores when disabled or exiting Alt-Screen.
+    let bright_wp = WallpaperImage::from_rgba(64, 64, [235, 220, 210, 255].repeat(64 * 64))
+        .expect("bright wallpaper");
+    h.app.set_demo_wallpaper("bright-test.png", bright_wp);
+    h.app.update_wallpaper_config(|wp| {
+        wp.scope = WallpaperScope::Terminal;
+        wp.fit = WallpaperFit::Stretch;
+        wp.opacity = 0.70;
+        wp.blur = 0.0;
+    });
+    h.frame();
+    h.frame();
+
+    let sample_x = (active_rect.x + active_rect.w * 0.75) as u32;
+    let sample_y = (active_rect.y + active_rect.h * 0.75) as u32;
+    let luma = |px: u32| -> u32 {
+        let r = (px >> 16) & 0xff;
+        let g = (px >> 8) & 0xff;
+        let b = px & 0xff;
+        r + g + b
+    };
+    let primary_luma = luma(pixel_at(h.snapshot(), sample_x, sample_y));
+
+    h.app.feed_active_pane_bytes(b"\x1b[?1049h");
+    h.frame();
+    let alt_enhanced_luma = luma(pixel_at(h.snapshot(), sample_x, sample_y));
+    assert!(
+        alt_enhanced_luma + 40 < primary_luma,
+        "Alt-Screen contrast enhancement must darken bright wallpaper scrim ({primary_luma} -> {alt_enhanced_luma})"
+    );
+
+    h.app.set_terminal_config(|t| {
+        t.tui_enhance_contrast = false;
+    });
+    h.frame();
+    let alt_unenhanced_luma = luma(pixel_at(h.snapshot(), sample_x, sample_y));
+    assert_eq!(
+        alt_unenhanced_luma, primary_luma,
+        "disabling tui_enhance_contrast must restore normal wallpaper opacity"
+    );
+
+    h.app.set_terminal_config(|t| {
+        t.tui_enhance_contrast = true;
+    });
+    h.app.feed_active_pane_bytes(b"\x1b[?1049l");
+    h.frame();
+    let after_exit_luma = luma(pixel_at(h.snapshot(), sample_x, sample_y));
+    assert_eq!(
+        after_exit_luma, primary_luma,
+        "exiting Alt-Screen must restore normal wallpaper opacity immediately"
+    );
+}
+
+#[test]
+fn parse_launch_args_supports_elevate_cwd_wt_flags_and_explorer_quotes() {
+    let a1 = parse_launch_args(["lovelyshell.exe", "--elevate", "--cwd", "C:\""]);
+    assert!(a1.elevate);
+    assert_eq!(a1.cwd.as_deref(), Some(Path::new(r"C:\")));
+
+    let a2 = parse_launch_args(["lovelyshell.exe", "--cwd=E:\\中文 目录\\\""]);
+    assert!(!a2.elevate);
+    assert_eq!(a2.cwd.as_deref(), Some(Path::new(r"E:\中文 目录")));
+
+    let a3 = parse_launch_args(["wt.exe", "-d", r"E:\LovelyShell"]);
+    assert!(!a3.elevate);
+    assert_eq!(a3.cwd.as_deref(), Some(Path::new(r"E:\LovelyShell")));
+
+    let a4 = parse_launch_args([
+        "wt.exe",
+        "--startingDirectory=E:\\LovelyShell\\",
+        "--elevate",
+    ]);
+    assert!(a4.elevate);
+    assert_eq!(a4.cwd.as_deref(), Some(Path::new(r"E:\LovelyShell")));
+
+    let a5 = parse_launch_args([
+        "wt.exe",
+        "--startingDirectory",
+        r"C:\",
+    ]);
+    assert!(!a5.elevate);
+    assert_eq!(a5.cwd.as_deref(), Some(Path::new(r"C:\")));
+
+    let existing_dir = std::env::temp_dir();
+    let a6 = parse_launch_args([
+        "lovelyshell.exe".to_string(),
+        existing_dir.to_string_lossy().into_owned(),
+    ]);
+    assert!(!a6.elevate);
+    assert_eq!(a6.cwd.as_deref(), Some(existing_dir.as_path()));
+}
+
+#[test]
 fn export_visual_screenshots_when_requested() {
     let Ok(dir) = std::env::var("LOVELYSHELL_SCREENSHOT_DIR") else {
         return;
@@ -1409,7 +1608,7 @@ fn export_visual_screenshots_when_requested() {
     )
     .expect("save 23");
 
-    // 24: Dark `薄雾暮色` Settings -> `桌面` showing `更新` and all 3 `默认终端` rows (`系统列表`, `默认接管`, `Win+X 菜单`)
+    // 24: Dark `薄雾暮色` Settings -> `桌面` showing `更新` and all 3 `默认终端` rows (`系统列表` + `执行别名`, `默认接管`, `右键菜单`)
     let mut h_dt = make_demo_harness("mist-dusk");
     h_dt.app.set_demo_default_terminal_status(DefaultTerminalViewStatus {
         developer_mode_enabled: true,
@@ -1417,7 +1616,7 @@ fn export_visual_screenshots_when_requested() {
         sparse_package_registered: true,
         com_registry_registered: true,
         is_active_default: true,
-        winx_replaced: true,
+        context_menu_registered: true,
         busy: false,
         feedback: None,
         feedback_is_error: false,
@@ -1431,4 +1630,37 @@ fn export_visual_screenshots_when_requested() {
         out.join("24_settings_desktop_default_terminal.png"),
     )
     .expect("save 24");
+
+    // 25: Dark `薄雾暮色` full-screen TUI vector showcase: rounded/double boxes, btop Braille +
+    //     1/8..8/8 block meters + shades, Neovim red/amber/blue/cyan undercurl/dotted/dashed/double
+    //     diagnostics, and clickable OSC 8 hyperlink
+    let mut h_tui = make_demo_harness("mist-dusk");
+    h_tui.app.toggle_zoom();
+    // Let the zoomed pane resize to full width (~122 cols) before feeding the 76-col TUI frames.
+    h_tui.frame();
+    h_tui.frame();
+    let tui_stream = concat!(
+        "\x1b[?1049h\x1b[2J\x1b[H\r\n",
+        "  \x1b[38;2;125;207;255m╭─────────────────────────── btop · 系统监控 ───────────────────────────╮\x1b[0m\r\n",
+        "  \x1b[38;2;125;207;255m│\x1b[0m CPU  \x1b[38;2;115;201;145m⣀⣠⣤⣶⣾⣿⣷⣶⣤⣠⣀⣠⣤⣶⣾⣿⣷⣶⣤⣠⣀⣠⣤⣶⣾⣿⣷⣶⣤⣠⣀\x1b[0m\x1b[65G18.4%\x1b[75G\x1b[38;2;125;207;255m│\x1b[0m\r\n",
+        "  \x1b[38;2;125;207;255m│\x1b[0m MEM  \x1b[38;2;110;168;254m▁▂▃▄▅▆▇██▇▆▅▄▃▂▁▁▂▃▄▅▆▇██▇▆▅▄▃▂▁\x1b[0m  \x1b[38;2;148;163;184m░▒▓█\x1b[0m\x1b[65G46.2%\x1b[75G\x1b[38;2;125;207;255m│\x1b[0m\r\n",
+        "  \x1b[38;2;125;207;255m│\x1b[0m NET  \x1b[38;2;245;194;107m⢀⢠⢰⢸⣿⢸⢰⢠⢀⢠⢰⢸⣿⢸⢰⢠⢀⢠⢰⢸⣿⢸⢰⢠⢀⢠⢰⢸⣿⢸⢰⢠\x1b[0m\x1b[65G4.2 MB/s\x1b[75G\x1b[38;2;125;207;255m│\x1b[0m\r\n",
+        "  \x1b[38;2;125;207;255m╰───────────────────────────────────────────────────────────────────────╯\x1b[0m\r\n",
+        "\r\n",
+        "  \x1b[38;2;167;139;250m╔══════════════════════ Neovim · LSP 诊断与超链接 ══════════════════════╗\x1b[0m\r\n",
+        "  \x1b[38;2;167;139;250m║\x1b[0m  12  let res = \x1b[4:3;58:2::248:113:113mmissing_symbol_error\x1b[0m(ctx)?;\x1b[51G\x1b[38;2;248;113;113m■ E0425 波浪下划线\x1b[0m\x1b[75G\x1b[38;2;167;139;250m║\x1b[0m\r\n",
+        "  \x1b[38;2;167;139;250m║\x1b[0m  13  let val = \x1b[4:4;58:2::251:191:36munused_variable_warn\x1b[0m;\x1b[51G\x1b[38;2;251;191;36m■ W0012 点状下划线\x1b[0m\x1b[75G\x1b[38;2;167;139;250m║\x1b[0m\r\n",
+        "  \x1b[38;2;167;139;250m║\x1b[0m  14  let tip = \x1b[4:5;58:2::96:165:250mclippy_dashed_hint\x1b[0m();\x1b[51G\x1b[38;2;96;165;250m■ H0008 虚线下划线\x1b[0m\x1b[75G\x1b[38;2;167;139;250m║\x1b[0m\r\n",
+        "  \x1b[38;2;167;139;250m║\x1b[0m  15  let doc = \x1b[4:2;58:2::94:234:212mdouble_underline_ref\x1b[0m;\x1b[51G\x1b[38;2;94;234;212m■ I0001 双实下划线\x1b[0m\x1b[75G\x1b[38;2;167;139;250m║\x1b[0m\r\n",
+        "  \x1b[38;2;167;139;250m╠═══════════════════════════════════════════════════════════════════════╣\x1b[0m\r\n",
+        "  \x1b[38;2;167;139;250m║\x1b[0m  OSC 8 超链接: \x1b[38;2;110;168;254;4m\x1b]8;;https://github.com/Tokeii0/LovelyShell\x07LovelyShell GitHub 仓库\x1b]8;;\x07\x1b[0m  \x1b[38;2;148;163;184m(Ctrl+点击直达)\x1b[0m\x1b[75G\x1b[38;2;167;139;250m║\x1b[0m\r\n",
+        "  \x1b[38;2;167;139;250m╚═══════════════════════════════════════════════════════════════════════╝\x1b[0m\r\n",
+    );
+    h_tui.app.feed_active_pane_bytes(tui_stream.as_bytes());
+    h_tui.frame();
+    save_snapshot_png(
+        h_tui.snapshot(),
+        out.join("25_tui_vector_graphics_and_undercurl.png"),
+    )
+    .expect("save 25");
 }

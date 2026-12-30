@@ -115,7 +115,7 @@ pub struct DefaultTerminalStatus {
     pub sparse_package_registered: bool,
     pub com_registry_registered: bool,
     pub is_active_default: bool,
-    pub winx_replaced: bool,
+    pub context_menu_registered: bool,
 }
 
 /// Backup of the user's prior `HKCU\Console\%%Startup` delegation settings.
@@ -338,12 +338,13 @@ pub fn build_sparse_appx_manifest(
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
   xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
   xmlns:virtualization="http://schemas.microsoft.com/appx/manifest/virtualization/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap3 uap10 com desktop6 virtualization rescap">
+  IgnorableNamespaces="uap uap3 uap5 uap10 com desktop6 virtualization rescap">
   <Identity Name="{SPARSE_PACKAGE_NAME}" Publisher="{SPARSE_PACKAGE_PUBLISHER}" Version="{ver_xml}" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>LovelyShell</DisplayName>
@@ -367,6 +368,11 @@ pub fn build_sparse_appx_manifest(
     <Application Id="App" Executable="{exe_xml}" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements AppListEntry="none" DisplayName="LovelyShell" Description="LovelyShell" BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
       <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="{exe_xml}" EntryPoint="Windows.FullTrustApplication">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="wt.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
         <uap3:Extension Category="windows.appExtension">
           <uap3:AppExtension Name="com.microsoft.windows.console.host" Id="ConsoleHost" DisplayName="LovelyShell" PublicFolder="Public">
             <uap3:Properties>
@@ -907,7 +913,7 @@ mod imp {
             sparse_package_registered: is_sparse_package_registered(),
             com_registry_registered: is_com_registry_registered(),
             is_active_default: is_lovelyshell_active_pair(con.as_deref(), term.as_deref()),
-            winx_replaced: crate::winx::is_winx_menu_replaced(),
+            context_menu_registered: crate::context_menu::is_context_menu_registered(),
         }
     }
 
@@ -2826,6 +2832,8 @@ mod tests {
         assert!(xml_with_ps.contains(IID_ITERMINAL_HANDOFF3_RAW));
         assert!(xml_with_ps.contains("unvirtualizedResources"));
         assert!(xml_with_ps.contains("Arguments=\"--com-handoff\""));
+        assert!(xml_with_ps.contains("windows.appExecutionAlias"));
+        assert!(xml_with_ps.contains("Alias=\"wt.exe\""));
 
         let xml_no_ps = build_sparse_appx_manifest("lovelyshell.exe", &clsid, "0.1.0.0", false);
         assert!(!xml_no_ps.contains("windows.comInterface"));

@@ -21,6 +21,7 @@ pub type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Hot-reload notification emitted by [`ConfigManager`].
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum ConfigEvent {
     Reloaded(AppConfig),
     Error(String),

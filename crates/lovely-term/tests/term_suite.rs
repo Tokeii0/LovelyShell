@@ -1,0 +1,826 @@
+//! Comprehensive unit & live Windows ConPTY integration tests for `lovely-term`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use lovely_config::{
+    ShellKind, ShellProfile, default_log_highlight_rules,
+};
+use lovely_term::{
+    ClosePaneResult, FocusDirection, GutterCommandStatus, InputModifiers, LeafPersistInfo,
+    LinkTarget, LogHighlighter, MouseAction, MouseButton, OscEvent, OscInterceptor, PaneId, RectF,
+    SearchState, SelectionType, SessionOptions, Side, SplitAxis, SplitNode, SplitterPath, TermKey,
+    TermModeFlags, TermWakeupEvent, TerminalSession, detect_link_at, detect_links_in_line,
+    encode_alternate_scroll, encode_focus, encode_key, encode_mouse_sgr, encode_paste,
+    parse_osc7_cwd, parse_porcelain_v2, prepare_launch_in_dir, query_git_status,
+    truncate_tail_utf8, unescape_osc633_e,
+};
+use uuid::Uuid;
+
+#[test]
+fn osc_interceptor_chunk_boundaries_and_cjk_utf8_safety() {
+    // Common Chinese characters whose UTF-8 encodings contain 0x9C (`本` E6 9C AC, `机` E6 9C BA,
+    // `未` E6 9C AA) and 0x9D (`来` E6 9D A5, `条` E6 9D A1).
+    let cjk = "本机未来条件测试";
+    assert!(cjk.as_bytes().contains(&0x9C));
+    assert!(cjk.as_bytes().contains(&0x9D));
+
+    let stream = format!(
+        "{cjk}\x1b]0;WindowTitle\x07\
+         \x1b]7;file://MYPC/C:/Users/my%20dir/%E9%A1%B9%E7%9B%AE\x07\
+         \x1b]133;A\x07PS> \x1b]133;B\x07\
+         \x1b]633;E;echo a\\x3bb\\\\c\x1b\\\
+         \x1b]133;C\x07output {cjk}\r\n\
+         \x1b]133;D;42\x1b\\"
+    );
+
+    // Whole-buffer run
+    let mut whole_bytes = Vec::new();
+    let mut whole_events = Vec::new();
+    let mut whole_parser = OscInterceptor::new();
+    whole_parser.feed(
+        stream.as_bytes(),
+        |b| whole_bytes.extend_from_slice(b),
+        |e| whole_events.push(e),
+    );
+
+    // Worst-case 1-byte-at-a-time chunk boundary run
+    let mut byte_bytes = Vec::new();
+    let mut byte_events = Vec::new();
+    let mut byte_parser = OscInterceptor::new();
+    for b in stream.as_bytes() {
+        byte_parser.feed(
+            std::slice::from_ref(b),
+            |s| byte_bytes.extend_from_slice(s),
+            |e| byte_events.push(e),
+        );
+    }
+
+    assert_eq!(whole_bytes, byte_bytes);
+    assert_eq!(whole_events, byte_events);
+
+    let passthrough = String::from_utf8(whole_bytes).expect("valid UTF-8 passthrough");
+    assert!(passthrough.contains(cjk));
+    assert!(passthrough.contains("\x1b]0;WindowTitle\x07"));
+    assert!(passthrough.contains("PS> "));
+    assert!(passthrough.contains(&format!("output {cjk}\r\n")));
+
+    assert_eq!(
+        whole_events,
+        vec![
+            OscEvent::Cwd(r"C:\Users\my dir\项目".to_string()),
+            OscEvent::PromptStart,
+            OscEvent::PromptEnd,
+            OscEvent::CommandLine(r"echo a;b\c".to_string()),
+            OscEvent::CommandStart,
+            OscEvent::CommandEnd {
+                exit_code: Some(42)
+            },
+        ]
+    );
+}
+
+#[test]
+fn osc7_and_osc633_helpers() {
+    assert_eq!(
+        parse_osc7_cwd("file://HOST/E:/LovelyShell/").as_deref(),
+        Some(r"E:\LovelyShell")
+    );
+    assert_eq!(
+        parse_osc7_cwd("file:///c:/").as_deref(),
+        Some(r"C:\")
+    );
+    assert_eq!(
+        parse_osc7_cwd("file://ubuntu/home/user/my%20repo/").as_deref(),
+        Some("/home/user/my repo")
+    );
+    assert_eq!(parse_osc7_cwd("中文中文中文"), None);
+    assert_eq!(
+        unescape_osc633_e(r"git commit -m \x22hi\x3b\\n\x22"),
+        "git commit -m \"hi;\\n\""
+    );
+
+    let chinese = "中文输出日志".repeat(20);
+    let truncated = truncate_tail_utf8(&chinese, 17);
+    assert!(truncated.len() <= 17);
+    assert!(chinese.ends_with(&truncated));
+}
+
+#[test]
+fn headless_session_osc133_tracking_scrollback_gutter_and_alt_screen() {
+    let session = TerminalSession::new_headless(80, 6);
+
+    // Command 1 (exit 0)
+    session.feed_bytes(
+        b"\x1b]7;file://PC/E:/LovelyShell\x07\
+          \x1b]133;A\x07PS> \x1b]133;B\x07echo hello\r\n\
+          \x1b]133;C\x07hello line 1\r\nhello line 2\r\n\
+          \x1b]133;D;0\x07",
+    );
+
+    // Command 2 (exit 1, pushes Command 1 into scrollback on a 6-row screen)
+    session.feed_bytes(
+        b"\x1b]133;A\x07PS> \x1b]133;B\x07\x1b]633;E;cargo test\x07cargo test\r\n\
+          \x1b]133;C\x07line A\r\nline B\r\nline C\r\nline D\r\nERR failed\r\n\
+          \x1b]133;D;1\x07\
+          \x1b]133;A\x07PS> \x1b]133;B\x07",
+    );
+
+    assert_eq!(session.cwd().as_deref(), Some(r"E:\LovelyShell"));
+    assert!(session.shell_integration_active());
+
+    let records = session.command_records();
+    assert_eq!(records.len(), 3);
+
+    assert_eq!(records[0].command_text, "echo hello");
+    assert_eq!(records[0].exit_code, Some(0));
+    assert!(!records[0].running);
+    assert!(records[0].output_text.contains("hello line 1"));
+    assert!(records[0].output_text.contains("hello line 2"));
+
+    assert_eq!(records[1].command_text, "cargo test");
+    assert_eq!(records[1].exit_code, Some(1));
+    assert!(records[1].output_text.contains("ERR failed"));
+    assert_eq!(
+        session.copy_command_output(records[1].id).as_deref(),
+        Some(records[1].output_text.as_str())
+    );
+
+    // Jump up to previous command in scrollback
+    assert!(session.jump_to_prev_command());
+    let snap_scrolled = session.snapshot();
+    assert!(snap_scrolled.display_offset > 0);
+    assert!(!snap_scrolled.gutter_marks.is_empty());
+
+    // Jump back down
+    assert!(session.jump_to_next_command());
+
+    // Scroll up 1 line so Command 2's prompt (at Line(-1) on a 6-row screen) is at viewport row 0
+    session.scroll_to_bottom();
+    session.scroll_display(1);
+    let snap_primary = session.snapshot();
+    assert!(!snap_primary.mode.alt_screen);
+    assert!(snap_primary.gutter_marks.iter().any(|m| {
+        m.command_id == records[1].id
+            && m.viewport_row == 0
+            && m.status == GutterCommandStatus::Failed(1)
+    }));
+    session.scroll_to_bottom();
+
+    // Enter alt-screen (TUI): gutter marks must vanish cleanly
+    session.feed_bytes(b"\x1b[?1049hTUI Screen");
+    let snap_alt = session.snapshot();
+    assert!(snap_alt.mode.alt_screen);
+    assert!(snap_alt.gutter_marks.is_empty());
+
+    // Leave alt-screen
+    session.feed_bytes(b"\x1b[?1049l");
+    assert!(!session.is_alt_screen());
+}
+
+#[test]
+fn saturated_scrollback_anchor_keeps_command_positions_accurate() {
+    let opts = SessionOptions {
+        scrollback_lines: 10,
+        ..SessionOptions::default()
+    };
+    let session = TerminalSession::new_headless_with_options(PaneId::new(), 40, 5, opts, None);
+
+    // Overflow the 10-line scrollback buffer significantly.
+    for i in 0..25 {
+        session.feed_bytes(format!("filler row {i:02}\r\n").as_bytes());
+    }
+
+    // Now run an OSC 133 command while scrollback is completely saturated.
+    session.feed_bytes(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;ls\x07ls\r\n\
+          \x1b]133;C\x07alpha.rs\r\nbeta.rs\r\n\
+          \x1b]133;D;0\x07",
+    );
+
+    let rec = session.last_finished_command().expect("finished record");
+    assert_eq!(rec.command_text, "ls");
+    assert_eq!(rec.exit_code, Some(0));
+    assert!(rec.output_text.contains("alpha.rs"));
+    assert!(rec.output_text.contains("beta.rs"));
+
+    // Scroll 2 more lines while saturated (pushes `$ ls` to Line(-1) on a 5-row screen).
+    // Scroll up 1 line and verify the gutter mark shifted to exact viewport row 0!
+    session.feed_bytes(b"extra1\r\nextra2\r\n");
+    session.scroll_display(1);
+    let snap = session.snapshot();
+    assert!(snap
+        .gutter_marks
+        .iter()
+        .any(|m| m.command_id == rec.id && m.viewport_row == 0));
+}
+
+#[test]
+fn search_overrides_smart_case_and_supports_regex_and_navigation() {
+    let session = TerminalSession::new_headless(60, 8);
+    session.feed_bytes(b"Alpha beta ALPHA\r\nerror 404\r\nERROR 500\r\n");
+
+    // Case-insensitive search even though query contains uppercase `ALPHA`
+    session.set_search("ALPHA", false, false);
+    let (cur, total, err, label) = session.search_status();
+    assert!(err.is_none());
+    assert_eq!(total, 2);
+    assert_eq!(cur, Some(1));
+    assert_eq!(label, "2/2");
+
+    // Case-sensitive search even though query is all lowercase `error`
+    session.set_search("error", false, true);
+    let (_, total, _, _) = session.search_status();
+    assert_eq!(total, 1);
+
+    // Regex search matching both 404 & 500
+    session.set_search(r"\b[45]\d{2}\b", true, false);
+    let (_, total, err, _) = session.search_status();
+    assert!(err.is_none());
+    assert_eq!(total, 2);
+
+    let m1 = session.search_next().expect("wrap to first");
+    let m2 = session.search_next().expect("move to second");
+    assert_ne!(m1, m2);
+    let m_back = session.search_prev().expect("back to first");
+    assert_eq!(m_back, m1);
+
+    // Snapshot flags search cells properly
+    let snap = session.snapshot();
+    let matched_cells = snap.cells.iter().filter(|c| c.search_match).count();
+    let current_cells = snap.cells.iter().filter(|c| c.search_current).count();
+    assert_eq!(matched_cells, 6); // "404" (3) + "500" (3)
+    assert_eq!(current_cells, 3);
+
+    // Invalid regex records error gracefully
+    session.set_search("[unclosed", true, false);
+    let (_, total, err, _) = session.search_status();
+    assert_eq!(total, 0);
+    assert!(err.is_some());
+
+    // Direct SearchState sanity check
+    let mut s = SearchState::new();
+    s.query = "abc".into();
+    s.case_sensitive = true;
+    assert_eq!(s.effective_pattern(), "(?-i)abc");
+    s.case_sensitive = false;
+    assert_eq!(s.effective_pattern(), "(?i)abc");
+}
+
+#[test]
+fn log_highlighter_colors_cjk_lines_and_pauses_on_alt_screen() {
+    let rules = default_log_highlight_rules();
+    let hl = LogHighlighter::new(&rules);
+    assert!(!hl.is_empty());
+
+    // CJK prefix ("中文 " = 2 + 2 + 1 = 5 display columns) before "ERROR"
+    let spans = hl.highlight_line("中文 ERROR 2026-12-30T12:00:00Z 127.0.0.1:8080");
+    assert!(spans.iter().any(|s| s.start_col == 5 && s.end_col == 10 && s.style.bold));
+    assert!(spans.len() >= 3); // ERROR, timestamp, IPv4
+
+    // Integrated into TerminalSession snapshot
+    let opts = SessionOptions {
+        log_highlights: rules,
+        log_highlight_enabled: true,
+        ..SessionOptions::default()
+    };
+    let session = TerminalSession::new_headless_with_options(PaneId::new(), 60, 4, opts, None);
+    session.feed_bytes("中文 ERROR 失败\r\n".as_bytes());
+    let snap = session.snapshot();
+    assert!(snap.cell(0, 5).unwrap().highlight.is_some()); // 'E'
+    assert!(snap.cell(0, 9).unwrap().highlight.is_some()); // 'R'
+    assert!(snap.cell(0, 0).unwrap().highlight.is_none()); // '中'
+
+    // Alt-screen MUST disable log highlights
+    session.feed_bytes(b"\x1b[?1049hERROR inside vim");
+    let alt_snap = session.snapshot();
+    assert!(alt_snap.mode.alt_screen);
+    assert!(alt_snap.cells.iter().all(|c| c.highlight.is_none()));
+}
+
+#[test]
+fn links_detection_handles_urls_win_paths_wsl_paths_relative_and_cjk() {
+    let line = "访问 https://rust-lang.org/learn. 或 E:\\LovelyShell\\src\\main.rs:42:10";
+    let links = detect_links_in_line(line, None, None);
+    assert_eq!(links.len(), 2);
+
+    // "访问 " = 2 + 2 + 1 = 5 display cols
+    assert_eq!(links[0].start_col, 5);
+    assert_eq!(
+        links[0].target,
+        LinkTarget::Url("https://rust-lang.org/learn".to_string())
+    );
+    assert_eq!(
+        links[1].target,
+        LinkTarget::FilePath {
+            path: r"E:\LovelyShell\src\main.rs".to_string(),
+            line: Some(42),
+            col: Some(10),
+        }
+    );
+
+    // Hit test at column inside URL
+    let hit = detect_link_at(line, 10, None, None).expect("hit url");
+    assert_eq!(hit.target, links[0].target);
+
+    // WSL path + distro mapping
+    let wsl_line = "at /home/dev/app/src/lib.rs:99:4";
+    let wsl_links = detect_links_in_line(wsl_line, Some("/home/dev/app"), Some("Ubuntu"));
+    assert_eq!(wsl_links.len(), 1);
+    assert_eq!(
+        wsl_links[0].target,
+        LinkTarget::WslPath {
+            distro: Some("Ubuntu".to_string()),
+            path: "/home/dev/app/src/lib.rs".to_string(),
+            line: Some(99),
+            col: Some(4),
+        }
+    );
+    assert_eq!(
+        wsl_links[0].windows_open_target(),
+        r"\\wsl.localhost\Ubuntu\home\dev\app\src\lib.rs"
+    );
+
+    // MSVC `(line,col)` + relative path
+    let rel_line = "  --> crates/lovely-term/src/lib.rs:15:3";
+    let rel_links = detect_links_in_line(rel_line, Some(r"E:\LovelyShell"), None);
+    assert_eq!(rel_links.len(), 1);
+    match &rel_links[0].target {
+        LinkTarget::FilePath { path, line, col } => {
+            assert!(path.ends_with("lib.rs"));
+            assert_eq!(*line, Some(15));
+            assert_eq!(*col, Some(3));
+        }
+        other => panic!("expected FilePath, got {other:?}"),
+    }
+}
+
+#[test]
+fn key_and_mouse_vt_encoding_matches_xterm_spec() {
+    let normal = TermModeFlags::default();
+    let app = TermModeFlags {
+        app_cursor: true,
+        ..Default::default()
+    };
+
+    // Arrows normal vs APP_CURSOR vs modified
+    assert_eq!(encode_key(TermKey::Up, InputModifiers::NONE, normal), Some(b"\x1b[A".to_vec()));
+    assert_eq!(encode_key(TermKey::Up, InputModifiers::NONE, app), Some(b"\x1bOA".to_vec()));
+    assert_eq!(
+        encode_key(
+            TermKey::Right,
+            InputModifiers { shift: false, ctrl: true, alt: false },
+            app
+        ),
+        Some(b"\x1b[1;5C".to_vec())
+    );
+
+    // Home / End / Ins / Del / PgUp / PgDn
+    assert_eq!(encode_key(TermKey::Home, InputModifiers::NONE, normal), Some(b"\x1b[H".to_vec()));
+    assert_eq!(encode_key(TermKey::End, InputModifiers::NONE, app), Some(b"\x1bOF".to_vec()));
+    assert_eq!(encode_key(TermKey::Insert, InputModifiers::NONE, normal), Some(b"\x1b[2~".to_vec()));
+    assert_eq!(
+        encode_key(
+            TermKey::Delete,
+            InputModifiers { shift: false, ctrl: true, alt: false },
+            normal
+        ),
+        Some(b"\x1b[3;5~".to_vec())
+    );
+    assert_eq!(encode_key(TermKey::PageUp, InputModifiers::NONE, normal), Some(b"\x1b[5~".to_vec()));
+    assert_eq!(encode_key(TermKey::PageDown, InputModifiers::NONE, normal), Some(b"\x1b[6~".to_vec()));
+
+    // F1..F12 with VT220 gaps
+    assert_eq!(encode_key(TermKey::F(1), InputModifiers::NONE, normal), Some(b"\x1bOP".to_vec()));
+    assert_eq!(encode_key(TermKey::F(4), InputModifiers::NONE, normal), Some(b"\x1bOS".to_vec()));
+    assert_eq!(encode_key(TermKey::F(5), InputModifiers::NONE, normal), Some(b"\x1b[15~".to_vec()));
+    assert_eq!(encode_key(TermKey::F(6), InputModifiers::NONE, normal), Some(b"\x1b[17~".to_vec()));
+    assert_eq!(encode_key(TermKey::F(10), InputModifiers::NONE, normal), Some(b"\x1b[21~".to_vec()));
+    assert_eq!(encode_key(TermKey::F(11), InputModifiers::NONE, normal), Some(b"\x1b[23~".to_vec()));
+    assert_eq!(encode_key(TermKey::F(12), InputModifiers::NONE, normal), Some(b"\x1b[24~".to_vec()));
+
+    // Basic editing, Shift+Tab, Ctrl, Alt
+    assert_eq!(encode_key(TermKey::Enter, InputModifiers::NONE, normal), Some(b"\r".to_vec()));
+    assert_eq!(encode_key(TermKey::Backspace, InputModifiers::NONE, normal), Some(vec![0x7F]));
+    assert_eq!(
+        encode_key(
+            TermKey::Backspace,
+            InputModifiers { shift: false, ctrl: true, alt: false },
+            normal
+        ),
+        Some(vec![0x08])
+    );
+    assert_eq!(
+        encode_key(
+            TermKey::Tab,
+            InputModifiers { shift: true, ctrl: false, alt: false },
+            normal
+        ),
+        Some(b"\x1b[Z".to_vec())
+    );
+    assert_eq!(
+        encode_key(
+            TermKey::Char('c'),
+            InputModifiers { shift: false, ctrl: true, alt: false },
+            normal
+        ),
+        Some(vec![0x03])
+    );
+    assert_eq!(
+        encode_key(
+            TermKey::Char(' '),
+            InputModifiers { shift: false, ctrl: true, alt: false },
+            normal
+        ),
+        Some(vec![0x00])
+    );
+    assert_eq!(
+        encode_key(
+            TermKey::Char('x'),
+            InputModifiers { shift: false, ctrl: false, alt: true },
+            normal
+        ),
+        Some(b"\x1bx".to_vec())
+    );
+
+    // Bracketed paste + breakout sanitization
+    assert_eq!(
+        encode_paste("echo hi\x1b[201~evil\r\n", true),
+        b"\x1b[200~echo hievil\r\x1b[201~"
+    );
+    assert_eq!(encode_paste("a\r\nb\n", false), b"a\rb\r");
+
+    // Focus reporting
+    let focus_mode = TermModeFlags {
+        focus_in_out: true,
+        ..Default::default()
+    };
+    assert_eq!(encode_focus(true, focus_mode), Some(&b"\x1b[I"[..]));
+    assert_eq!(encode_focus(false, focus_mode), Some(&b"\x1b[O"[..]));
+    assert_eq!(encode_focus(true, normal), None);
+
+    // SGR 1006 mouse events
+    let sgr_mode = TermModeFlags {
+        mouse_drag: true,
+        sgr_mouse: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_mouse_sgr(MouseButton::Left, MouseAction::Press, 10, 5, InputModifiers::NONE, sgr_mode),
+        Some(b"\x1b[<0;11;6M".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_sgr(MouseButton::Left, MouseAction::Release, 10, 5, InputModifiers::NONE, sgr_mode),
+        Some(b"\x1b[<0;11;6m".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_sgr(MouseButton::Left, MouseAction::Move, 11, 5, InputModifiers::NONE, sgr_mode),
+        Some(b"\x1b[<32;12;6M".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_sgr(MouseButton::WheelUp, MouseAction::Press, 0, 0, InputModifiers::NONE, sgr_mode),
+        Some(b"\x1b[<64;1;1M".to_vec())
+    );
+    // Buttonless move ignored in MOUSE_DRAG (1002)
+    assert_eq!(
+        encode_mouse_sgr(MouseButton::None, MouseAction::Move, 1, 1, InputModifiers::NONE, sgr_mode),
+        None
+    );
+
+    // Alternate scroll on alt-screen
+    let alt_scroll = TermModeFlags {
+        alt_screen: true,
+        alternate_scroll: true,
+        app_cursor: true,
+        ..Default::default()
+    };
+    assert_eq!(encode_alternate_scroll(2, alt_scroll), Some(b"\x1bOA\x1bOA".to_vec()));
+    assert_eq!(encode_alternate_scroll(-1, alt_scroll), Some(b"\x1bOB".to_vec()));
+}
+
+#[test]
+fn shell_integration_prepares_zero_invasive_temp_scripts_with_lf_only_posix() {
+    let dir = std::env::temp_dir().join(format!("lovelyshell-test-{}", Uuid::new_v4()));
+
+    // PowerShell 7
+    let pwsh = ShellProfile {
+        id: "pwsh".into(),
+        name: "PowerShell 7".into(),
+        shell_kind: ShellKind::Pwsh,
+        program: "pwsh.exe".into(),
+        args: vec![],
+        working_dir: None,
+        env: BTreeMap::new(),
+        shell_integration: true,
+        icon: "terminal".into(),
+        wsl_distro: None,
+        auto_discovered: true,
+    };
+    let spec = prepare_launch_in_dir(&pwsh, &dir);
+    assert!(spec.integration_injected);
+    assert!(spec.args.iter().any(|a| a == "-NoExit"));
+    assert!(!spec.args.iter().any(|a| a.eq_ignore_ascii_case("-NoProfile")));
+    assert!(!spec.args.iter().any(|a| a.eq_ignore_ascii_case("-ExecutionPolicy")));
+    assert!(dir.join("pwsh.ps1").is_file());
+
+    // Git Bash
+    let git_bash = ShellProfile {
+        shell_kind: ShellKind::GitBash,
+        program: r"C:\Program Files\Git\bin\bash.exe".into(),
+        args: vec!["--login".into()],
+        ..pwsh.clone()
+    };
+    let bash_spec = prepare_launch_in_dir(&git_bash, &dir);
+    assert!(bash_spec.integration_injected);
+    assert!(!bash_spec.args.iter().any(|a| a == "--login"));
+    assert!(bash_spec.args.iter().any(|a| a == "--init-file"));
+    let bash_bytes = std::fs::read(dir.join("bash.sh")).expect("bash.sh written");
+    assert!(!bash_bytes.contains(&b'\r'), "bash.sh must use LF-only line endings");
+
+    // WSL2 (bash & zsh)
+    let wsl = ShellProfile {
+        shell_kind: ShellKind::Wsl,
+        program: "wsl.exe".into(),
+        wsl_distro: Some("Ubuntu".into()),
+        ..pwsh.clone()
+    };
+    let wsl_spec = prepare_launch_in_dir(&wsl, &dir);
+    assert!(wsl_spec.integration_injected);
+    assert_eq!(wsl_spec.env.get("WSL_UTF8").map(String::as_str), Some("1"));
+    assert!(
+        wsl_spec
+            .env
+            .get("WSLENV")
+            .is_some_and(|v| v.contains("LOVELYSHELL_INIT_DIR/p"))
+    );
+    assert!(wsl_spec.args.windows(2).any(|w| w == ["-d", "Ubuntu"]));
+    let zshrc_bytes = std::fs::read(dir.join("zsh").join(".zshrc")).expect(".zshrc written");
+    assert!(!zshrc_bytes.contains(&b'\r'), ".zshrc must use LF-only line endings");
+
+    // CMD fallback
+    let cmd = ShellProfile {
+        shell_kind: ShellKind::Cmd,
+        program: "cmd.exe".into(),
+        ..pwsh.clone()
+    };
+    let cmd_spec = prepare_launch_in_dir(&cmd, &dir);
+    assert!(!cmd_spec.integration_injected);
+    assert!(cmd_spec.args.is_empty());
+
+    // Per-profile toggle off
+    let disabled = ShellProfile {
+        shell_integration: false,
+        ..pwsh
+    };
+    assert!(!prepare_launch_in_dir(&disabled, &dir).integration_injected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_porcelain_v2_parsing_and_repo_query() {
+    let sample = "\
+# branch.oid 1234567890abcdef
+# branch.head main
+# branch.upstream origin/main
+# branch.ab +2 -1
+1 M. N... 100644 100644 100644 a b src/lib.rs
+1 .M N... 100644 100644 100644 a b src/main.rs
+? untracked.txt
+";
+    let info = parse_porcelain_v2(sample).expect("parsed git status");
+    assert_eq!(info.branch, "main");
+    assert!(info.dirty);
+    assert_eq!(info.staged, 1);
+    assert_eq!(info.unstaged, 1);
+    assert_eq!(info.untracked, 1);
+    assert_eq!(info.ahead, 2);
+    assert_eq!(info.behind, 1);
+    assert_eq!(info.badge(), "main * ↑2 ↓1");
+
+    let detached = "# branch.oid abcdef1234567890\n# branch.head (detached)\n";
+    let det = parse_porcelain_v2(detached).expect("detached");
+    assert_eq!(det.branch, "@abcdef1");
+    assert!(!det.dirty);
+    assert_eq!(det.badge(), "@abcdef1");
+
+    // Live query on workspace repo with CREATE_NO_WINDOW
+    let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live = query_git_status(repo_dir).expect("workspace is a git repo");
+    assert!(!live.branch.is_empty());
+}
+
+#[test]
+fn split_tree_layout_navigation_close_and_state_roundtrip() {
+    let p1 = PaneId::new();
+    let p2 = PaneId::new();
+    let p3 = PaneId::new();
+
+    let mut root = SplitNode::leaf(p1);
+    assert!(root.split_pane(p1, SplitAxis::Horizontal, p2));
+    assert!(root.split_pane(p2, SplitAxis::Vertical, p3));
+    assert_eq!(root.pane_count(), 3);
+    assert_eq!(root.pane_ids(), vec![p1, p2, p3]);
+
+    // Clamped ratio update + NaN guard on root splitter
+    assert!(root.set_ratio(&SplitterPath(vec![]), f32::NAN));
+    let nan_layout = root.layout(RectF::new(0.0, 0.0, 1004.0, 604.0), 4.0);
+    assert!((nan_layout.panes[0].1.width - 500.0).abs() <= 1.0);
+
+    assert!(root.set_ratio(&SplitterPath(vec![]), 0.99));
+    let bounds = RectF::new(0.0, 0.0, 1004.0, 604.0);
+    let layout = root.layout(bounds, 4.0);
+    assert_eq!(layout.panes.len(), 3);
+    assert_eq!(layout.splitters.len(), 2);
+    // Clamped to MAX_SPLIT_RATIO = 0.85 -> 850px
+    assert!((layout.panes[0].1.width - 850.0).abs() <= 1.0);
+
+    // Reset to 0.5 and verify geometric neighbor navigation
+    assert!(root.set_ratio(&SplitterPath(vec![]), 0.5));
+    assert_eq!(root.neighbor_in_direction(p1, FocusDirection::Right, bounds, 4.0), Some(p2));
+    assert_eq!(root.neighbor_in_direction(p2, FocusDirection::Left, bounds, 4.0), Some(p1));
+    assert_eq!(root.neighbor_in_direction(p2, FocusDirection::Down, bounds, 4.0), Some(p3));
+    assert_eq!(root.neighbor_in_direction(p3, FocusDirection::Up, bounds, 4.0), Some(p2));
+    assert_eq!(root.neighbor_in_direction(p1, FocusDirection::Left, bounds, 4.0), None);
+
+    // Persist to lovely_config::SplitNodeState and restore
+    let state = root.to_state(&|id| LeafPersistInfo {
+        profile_id: format!("prof-{}", id.0),
+        cwd: Some(r"E:\LovelyShell".into()),
+        title: Some("sh".into()),
+    });
+    let mut restored_leaves = Vec::new();
+    let restored = SplitNode::from_state(&state, &mut |id, prof, cwd, title| {
+        restored_leaves.push((id, prof.to_string(), cwd.map(str::to_string), title.map(str::to_string)));
+    });
+    assert_eq!(restored, root);
+    assert_eq!(restored_leaves.len(), 3);
+
+    // Close panes cleanly
+    assert_eq!(
+        root.close_pane(p2),
+        ClosePaneResult::Closed { replacement_focus: p3 }
+    );
+    assert_eq!(root.pane_ids(), vec![p1, p3]);
+    assert_eq!(
+        root.close_pane(p3),
+        ClosePaneResult::Closed { replacement_focus: p1 }
+    );
+    assert_eq!(root.close_pane(p1), ClosePaneResult::ClosedLastPane);
+}
+
+#[test]
+fn selection_and_paste_work_on_headless_session() {
+    let session = TerminalSession::new_headless(40, 4);
+    session.feed_bytes(b"hello world from lovelyshell\r\n");
+
+    session.start_selection(0, 6, SelectionType::Simple, Side::Left);
+    session.update_selection(0, 10, Side::Right);
+    assert_eq!(session.selection_to_string().as_deref(), Some("world"));
+
+    // Enable bracketed paste and verify send_paste wraps output
+    session.feed_bytes(b"\x1b[?2004h");
+    session.send_paste("abc\r\ndef");
+    assert_eq!(
+        session.take_headless_written(),
+        b"\x1b[200~abc\rdef\x1b[201~"
+    );
+}
+
+#[test]
+fn live_windows_conpty_smoke_test_output_and_clean_close() {
+    let saw_output = Arc::new(AtomicBool::new(false));
+    let saw_output_cb = Arc::clone(&saw_output);
+
+    let profile = ShellProfile {
+        id: "cmd-smoke".into(),
+        name: "CMD".into(),
+        shell_kind: ShellKind::Cmd,
+        program: r"C:\Windows\System32\cmd.exe".into(),
+        args: vec!["/Q".into()],
+        working_dir: Some(env!("CARGO_MANIFEST_DIR").to_string()),
+        env: BTreeMap::new(),
+        shell_integration: false,
+        icon: "terminal".into(),
+        wsl_distro: None,
+        auto_discovered: false,
+    };
+
+    let session = TerminalSession::spawn(
+        &profile,
+        100,
+        24,
+        SessionOptions::default(),
+        Arc::new(move |ev| {
+            if matches!(ev, TermWakeupEvent::Output(_)) {
+                saw_output_cb.store(true, Ordering::Release);
+            }
+        }),
+    )
+    .expect("spawn cmd.exe on Windows ConPTY");
+
+    session.write_bytes(b"echo LOVELYSHELL_CONPTY_OK\r");
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let snap = session.snapshot();
+        for row in 0..snap.rows {
+            if snap.line_text(row).contains("LOVELYSHELL_CONPTY_OK") {
+                found = true;
+                break;
+            }
+        }
+        if found {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    assert!(saw_output.load(Ordering::Acquire), "expected PTY output wakeup");
+    assert!(found, "expected echo marker in ConPTY snapshot");
+
+    // Verify clean no-hang teardown!
+    let t0 = Instant::now();
+    session.kill_and_wait();
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "ConPTY teardown took too long: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn live_powershell_conpty_zero_invasive_osc_integration_and_clean_close() {
+    let saw_cwd = Arc::new(AtomicBool::new(false));
+    let saw_cwd_cb = Arc::clone(&saw_cwd);
+
+    let profile = ShellProfile {
+        id: "ps5-osc-smoke".into(),
+        name: "Windows PowerShell".into(),
+        shell_kind: ShellKind::PowerShell5,
+        program: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+        args: vec!["-NoProfile".into()],
+        working_dir: Some(env!("CARGO_MANIFEST_DIR").to_string()),
+        env: BTreeMap::new(),
+        shell_integration: true,
+        icon: "terminal".into(),
+        wsl_distro: None,
+        auto_discovered: false,
+    };
+
+    let session = TerminalSession::spawn(
+        &profile,
+        100,
+        24,
+        SessionOptions::default(),
+        Arc::new(move |ev| {
+            if matches!(ev, TermWakeupEvent::CwdChanged(_, _)) {
+                saw_cwd_cb.store(true, Ordering::Release);
+            }
+        }),
+    )
+    .expect("spawn powershell.exe on Windows ConPTY");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if session.shell_integration_active() && session.cwd().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(
+        session.shell_integration_active(),
+        "expected OSC 133 prompt markers from PowerShell init script"
+    );
+    assert!(
+        session.cwd().is_some() || saw_cwd.load(Ordering::Acquire),
+        "expected OSC 7 CWD from PowerShell init script"
+    );
+
+    // Execute a command and confirm clean teardown
+    session.write_bytes(b"Write-Output 'PS_OSC_VERIFIED'\r");
+    let out_deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_marker = false;
+    while Instant::now() < out_deadline {
+        let snap = session.snapshot();
+        if (0..snap.rows).any(|r| snap.line_text(r).contains("PS_OSC_VERIFIED")) {
+            saw_marker = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(saw_marker, "expected PowerShell command output on ConPTY");
+
+    let t0 = Instant::now();
+    session.kill_and_wait();
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "PowerShell ConPTY teardown took too long: {:?}",
+        t0.elapsed()
+    );
+}

@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 cpui.workspace = true
 cpui-desktop.workspace = true
 cpui-notify.workspace = true

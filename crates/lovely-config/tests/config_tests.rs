@@ -75,6 +75,7 @@ fn default_config_toml_roundtrip_and_partial_defaults() {
 [appearance]
 theme_id = "tokyo-night"
 window_opacity = 0.25
+font_size = nan
 
 [ai]
 provider = "ollama"
@@ -85,12 +86,30 @@ model = "qwen2.5-coder:7b"
     assert_eq!(parsed.appearance.font_family, "Cascadia Mono");
     assert_eq!(parsed.ai.provider, AiProvider::Ollama);
     assert_eq!(parsed.ai.model, "qwen2.5-coder:7b");
+    assert_eq!(parsed.ai.effective_base_url(), "http://127.0.0.1:11434");
+    assert_eq!(cfg.ai.effective_base_url(), "https://api.openai.com/v1");
     assert_eq!(parsed.terminal.scrollback_lines, 10_000);
     assert_eq!(parsed.log_highlights.len(), default_log_highlight_rules().len());
 
-    // Sanitize should clamp out-of-range opacity.
+    // HTTP error highlight rule matches explicit HTTP/status errors without false positives on plain numbers.
+    let http_rule = cfg
+        .log_highlights
+        .iter()
+        .find(|r| r.id == "log-http-err")
+        .expect("http err rule")
+        .compile()
+        .expect("compile http err");
+    assert!(http_rule.is_match("HTTP/1.1 404 Not Found"));
+    assert!(http_rule.is_match("HTTP/2 503"));
+    assert!(http_rule.is_match("status=500"));
+    assert!(http_rule.is_match("status: 429"));
+    assert!(!http_rule.is_match("src/main.rs:420:10"));
+    assert!(!http_rule.is_match("elapsed 500 ms on port 443 (512 KB)"));
+
+    // Sanitize should clamp out-of-range opacity and recover NaN floats to defaults.
     parsed.sanitize();
     assert!((parsed.appearance.window_opacity - 0.70).abs() < f32::EPSILON);
+    assert!((parsed.appearance.font_size - 13.5).abs() < f32::EPSILON);
 
     // Profile merge & default selection priority (pwsh > powershell5 > cmd).
     cfg.merge_discovered_profiles(vec![
@@ -130,9 +149,9 @@ fn themes_and_color_helpers() {
     // Unknown theme falls back to default dark mist-dusk.
     assert_eq!(resolve_theme("non-existent").id, DEFAULT_THEME_ID);
     assert_eq!(resolve_theme("TOKYO-NIGHT").id, "tokyo-night");
-    assert_eq!(resolve_theme("catppuccin-latte").is_dark, false);
+    assert!(!resolve_theme("catppuccin-latte").is_dark);
 
-    // Hex parsing & formatting.
+    // Hex parsing & formatting (including non-ASCII UTF-8 safety).
     let c3 = ColorRgb::from_hex("#abc").expect("3-digit hex");
     assert_eq!(c3, ColorRgb::new(0xAA, 0xBB, 0xCC));
     assert_eq!(c3.to_hex(), "#AABBCC");
@@ -141,6 +160,8 @@ fn themes_and_color_helpers() {
     assert_eq!(c8, ColorRgba::new(0x6E, 0xA8, 0xFE, 0x80));
     assert_eq!(c8.to_hex(), "#6EA8FE80");
     assert!(ColorRgba::from_hex("#12345").is_err());
+    assert!(ColorRgb::from_hex("红色").is_err());
+    assert!(ColorRgba::from_hex("a红色b").is_err());
 
     // Blend & xterm 256 resolution.
     let mid = ColorRgb::new(0, 0, 0).blend(ColorRgb::new(100, 200, 50), 0.5);

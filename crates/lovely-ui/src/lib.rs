@@ -2,5 +2,20 @@
 //! custom top bar, recursive split-pane terminal canvas, rich bottom status bar,
 //! command palette, `Ctrl+K` AI bar, search overlay, and live settings modal.
 
-/// Placeholder crate identifier for workspace wiring verification.
+pub mod command_palette;
+pub mod settings_view;
+pub mod theme_bridge;
+pub mod widgets;
+
+/// Crate identifier.
 pub const CRATE_NAME: &str = "lovely-ui";
+
+pub use command_palette::{
+    CommandPaletteState, PaletteCategory, PaletteItem, PaletteSelection, filter_palette_items,
+    render_command_palette,
+};
+pub use settings_view::{SettingsAction, SettingsState, SettingsTab, render_settings_modal};
+pub use theme_bridge::{
+    BUILTIN_MONO_FAMILIES, UiTokens, build_font_set, mono_font_for, mono_font_kind_for,
+    rgb_alpha_to_cpui, rgb_to_cpui, rgba_to_cpui, with_alpha,
+};

@@ -25,6 +25,9 @@ impl ColorRgb {
     /// Parse `#RGB`, `RGB`, `#RRGGBB`, or `RRGGBB`.
     pub fn from_hex(input: &str) -> Result<Self> {
         let s = input.trim().trim_start_matches('#');
+        if !s.is_ascii() {
+            return Err(ConfigError::InvalidColor(input.to_string()));
+        }
         match s.len() {
             3 => {
                 let r = parse_hex_nibble(s.as_bytes()[0], input)?;
@@ -128,6 +131,9 @@ impl ColorRgba {
     /// Parse `#RGB`, `#RRGGBB`, or `#RRGGBBAA` (with optional leading `#`).
     pub fn from_hex(input: &str) -> Result<Self> {
         let s = input.trim().trim_start_matches('#');
+        if !s.is_ascii() {
+            return Err(ConfigError::InvalidColor(input.to_string()));
+        }
         match s.len() {
             3 | 6 => Ok(ColorRgb::from_hex(input)?.with_alpha(255)),
             8 => {

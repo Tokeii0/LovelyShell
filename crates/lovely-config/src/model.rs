@@ -117,6 +117,14 @@ fn default_run_count() -> u32 {
     1
 }
 
+fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 /// Windows 11 DWM backdrop material.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -457,7 +465,7 @@ pub fn default_log_highlight_rules() -> Vec<LogHighlightRule> {
         LogHighlightRule {
             id: "log-http-err".into(),
             name: "HTTP 错误".into(),
-            pattern: r"\b(?:HTTP/\d(?:\.\d)?\s+)?[45]\d{2}\b".into(),
+            pattern: r"(?i)\b(?:HTTP/\d(?:\.\d)?\s+|status[=:]\s*)[45]\d{2}\b".into(),
             enabled: true,
             fg: Some("#F38BA8".into()),
             bg: None,
@@ -502,7 +510,6 @@ impl AiProvider {
 #[serde(default)]
 pub struct AiConfig {
     pub provider: AiProvider,
-    #[serde(default = "default_ai_base_url")]
     pub base_url: String,
     pub api_key: String,
     #[serde(default = "default_ai_model")]
@@ -523,7 +530,7 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             provider: AiProvider::OpenAiCompatible,
-            base_url: default_ai_base_url(),
+            base_url: String::new(),
             api_key: String::new(),
             model: default_ai_model(),
             temperature: default_ai_temperature(),
@@ -838,22 +845,43 @@ impl AppConfig {
         KeybindingMap::from_overrides(&self.keybindings)
     }
 
-    /// Clamp numeric settings into safe UI/rendering bounds.
+    /// Clamp numeric settings into safe UI/rendering bounds (recovering NaN/Inf to defaults).
     pub fn sanitize(&mut self) {
-        self.appearance.window_opacity = self.appearance.window_opacity.clamp(0.70, 1.0);
-        self.appearance.font_size = self.appearance.font_size.clamp(8.0, 48.0);
-        self.appearance.line_height = self.appearance.line_height.clamp(1.0, 2.5);
-        self.appearance.sidebar_width = self.appearance.sidebar_width.clamp(180.0, 360.0);
-        self.appearance.inactive_pane_dim = self.appearance.inactive_pane_dim.clamp(0.0, 0.5);
-        self.appearance.padding_x = self.appearance.padding_x.clamp(0.0, 40.0);
-        self.appearance.padding_y = self.appearance.padding_y.clamp(0.0, 40.0);
+        self.appearance.window_opacity = clamp_finite(
+            self.appearance.window_opacity,
+            default_window_opacity(),
+            0.70,
+            1.0,
+        );
+        self.appearance.font_size =
+            clamp_finite(self.appearance.font_size, default_font_size(), 8.0, 48.0);
+        self.appearance.line_height =
+            clamp_finite(self.appearance.line_height, default_line_height(), 1.0, 2.5);
+        self.appearance.sidebar_width = clamp_finite(
+            self.appearance.sidebar_width,
+            default_sidebar_width(),
+            180.0,
+            360.0,
+        );
+        self.appearance.inactive_pane_dim = clamp_finite(
+            self.appearance.inactive_pane_dim,
+            default_inactive_pane_dim(),
+            0.0,
+            0.5,
+        );
+        self.appearance.padding_x =
+            clamp_finite(self.appearance.padding_x, default_padding_x(), 0.0, 40.0);
+        self.appearance.padding_y =
+            clamp_finite(self.appearance.padding_y, default_padding_y(), 0.0, 40.0);
 
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(500, 200_000);
 
-        self.window.width = self.window.width.clamp(640.0, 7680.0);
-        self.window.height = self.window.height.clamp(420.0, 4320.0);
+        self.window.width = clamp_finite(self.window.width, default_window_width(), 640.0, 7680.0);
+        self.window.height =
+            clamp_finite(self.window.height, default_window_height(), 420.0, 4320.0);
 
-        self.ai.temperature = self.ai.temperature.clamp(0.0, 2.0);
+        self.ai.temperature =
+            clamp_finite(self.ai.temperature, default_ai_temperature(), 0.0, 2.0);
         self.ai.max_context_lines = self.ai.max_context_lines.clamp(10, 500);
         self.ai.timeout_secs = self.ai.timeout_secs.clamp(5, 300);
 

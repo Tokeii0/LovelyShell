@@ -1,6 +1,47 @@
-//! Terminal emulation engine (`alacritty_terminal` + `portable-pty` ConPTY),
-//! OSC 133/7 zero-invasive shell integration, command tracking, link detection,
-//! live regex search, log highlighting, and split-pane session management.
+//! Terminal emulation engine (`alacritty_terminal 0.26.0` + `portable-pty 0.9.0` ConPTY),
+//! OSC 133/7/633 streaming command tracker, zero-invasive Windows shell integration,
+//! live regex search, log highlighting, smart link detection, key/mouse VT encoding,
+//! background Git status monitoring, and recursive split-pane layout management.
 
-/// Placeholder crate identifier for workspace wiring verification.
+pub mod git;
+pub mod highlight;
+pub mod input;
+pub mod links;
+pub mod osc;
+pub mod search;
+pub mod session;
+pub mod shell_integration;
+pub mod snapshot;
+pub mod split;
+
+/// Crate identifier.
 pub const CRATE_NAME: &str = "lovely-term";
+
+pub use alacritty_terminal::index::Side;
+pub use alacritty_terminal::selection::SelectionType;
+
+pub use git::{GitStatusInfo, GitStatusMonitor, parse_porcelain_v2, query_git_status};
+pub use highlight::{HighlightSpan, LogHighlighter};
+pub use input::{
+    InputModifiers, MouseAction, MouseButton, TermKey, encode_alternate_scroll, encode_focus,
+    encode_key, encode_mouse_sgr, encode_paste,
+};
+pub use links::{DetectedLink, LinkTarget, detect_link_at, detect_links_in_line, split_path_line_col};
+pub use osc::{
+    CommandRecord, CommandTracker, CommandTrackerUpdate, MAX_CAPTURED_OUTPUT_BYTES, OscEvent,
+    OscInterceptor, OscSegment, parse_osc7_cwd, truncate_tail_utf8, unescape_osc633_e,
+};
+pub use search::{SearchMatch, SearchState};
+pub use session::{SessionOptions, TermWakeupCallback, TermWakeupEvent, TerminalSession};
+pub use shell_integration::{
+    BASH_INIT_SCRIPT, LaunchSpec, PWSH_INIT_SCRIPT, ZSH_RC_SCRIPT, init_scripts_dir,
+    prepare_launch, prepare_launch_in_dir, standard_terminal_env,
+};
+pub use snapshot::{
+    CellStyleFlags, CursorKind, CursorSnapshot, GutterCommandMark, GutterCommandStatus,
+    HighlightOverride, RenderCell, TermColor, TermModeFlags, TerminalSnapshot,
+};
+pub use split::{
+    ClosePaneResult, FocusDirection, LeafPersistInfo, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneId,
+    RectF, SplitAxis, SplitLayout, SplitNode, SplitterHandle, SplitterPath,
+};

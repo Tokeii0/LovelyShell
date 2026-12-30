@@ -1,0 +1,21 @@
+[package]
+name = "lovely-term"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+lovely-config.workspace = true
+parking_lot.workspace = true
+portable-pty.workspace = true
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+unicode-width.workspace = true
+uuid.workspace = true
+vte.workspace = true

@@ -1,0 +1,80 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lovely-config",
+    "crates/lovely-term",
+    "crates/lovely-ai",
+    "crates/lovely-win",
+    "crates/lovely-ui",
+    "crates/lovely-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+lovely-config = { path = "crates/lovely-config" }
+lovely-term = { path = "crates/lovely-term" }
+lovely-ai = { path = "crates/lovely-ai" }
+lovely-win = { path = "crates/lovely-win" }
+lovely-ui = { path = "crates/lovely-ui" }
+
+# CPUI 0.4.3 ecosystem
+cpui = { version = "0.4.3", features = ["png"] }
+cpui-desktop = "0.4.3"
+cpui-notify = "0.4.3"
+cpui-icons = "0.4.3"
+cpui-test = "0.4.3"
+
+# Terminal emulation & ConPTY
+alacritty_terminal = "0.26.0"
+portable-pty = "0.9.0"
+vte = { version = "0.15.0", default-features = false, features = ["std", "ansi"] }
+parking_lot = "0.12.5"
+unicode-width = "0.2.2"
+
+# Configuration, utilities & diagnostics
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+regex = "1.13.2"
+notify = "8.2.2"
+directories = "6.0.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+thiserror = "2.0.27"
+anyhow = "1.0.105"
+
+# AI HTTP streaming client (pure Rust rustls + ring, no OpenSSL/Perl/CMake)
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip", "json"] }
+
+# Windows native Win32/DWM APIs (pinned to 0.59 to share with cpui & alacritty_terminal)
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev.package.cpui]
+opt-level = 2
+
+[profile.dev.package.cpui-render]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

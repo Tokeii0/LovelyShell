@@ -1,0 +1,28 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Screenshots & local test captures (unless committed under docs/ or tests/)
+/screenshots/
+*.png.tmp
+
+# Portable mode local data in dev workspace
+/portable-data/
+/config.toml
+/session.json
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.iml

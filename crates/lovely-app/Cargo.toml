@@ -1,0 +1,26 @@
+[package]
+name = "lovely-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lovelyshell"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cpui.workspace = true
+cpui-desktop.workspace = true
+cpui-notify.workspace = true
+lovely-ai.workspace = true
+lovely-config.workspace = true
+lovely-term.workspace = true
+lovely-ui.workspace = true
+lovely-win.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+cpui-test.workspace = true

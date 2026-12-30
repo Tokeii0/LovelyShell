@@ -875,8 +875,14 @@ fn live_windows_conpty_smoke_test_output_and_clean_close() {
     );
 }
 
+/// Serializes live Windows PowerShell 5.1 ConPTY tests so cold CI runners (4 vCPU) do not
+/// launch three .NET 4.8 CLR + AMSI + PSReadLine instances concurrently or race on the shared
+/// default `%TEMP%\lovelyshell-init\v1\prompt.env`.
+static PS_LIVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn live_powershell_conpty_zero_invasive_osc_integration_and_clean_close() {
+    let _ps_guard = PS_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let saw_cwd = Arc::new(AtomicBool::new(false));
     let saw_cwd_cb = Arc::clone(&saw_cwd);
 
@@ -907,7 +913,7 @@ fn live_powershell_conpty_zero_invasive_osc_integration_and_clean_close() {
     )
     .expect("spawn powershell.exe on Windows ConPTY");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if session.shell_integration_active() && session.cwd().is_some() {
             break;
@@ -926,7 +932,7 @@ fn live_powershell_conpty_zero_invasive_osc_integration_and_clean_close() {
 
     // Execute a command and confirm clean teardown
     session.write_bytes(b"Write-Output 'PS_OSC_VERIFIED'\r");
-    let out_deadline = Instant::now() + Duration::from_secs(6);
+    let out_deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_marker = false;
     while Instant::now() < out_deadline {
         let snap = session.snapshot();
@@ -1158,6 +1164,7 @@ fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
 
 #[test]
 fn live_powershell_conpty_default_powerline_prompt_emits_truecolor_glyphs_and_osc() {
+    let _ps_guard = PS_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Use a test-private `prompt.env` so parallel tests never race on the shared temp file,
     // and we can verify live hot-reload from `powerline` -> `starship` on the next Enter!
     let hot_dir = std::env::temp_dir().join(format!("lovelyshell-ps5-hot-{}", Uuid::new_v4()));
@@ -1194,7 +1201,7 @@ fn live_powershell_conpty_default_powerline_prompt_emits_truecolor_glyphs_and_os
     )
     .expect("spawn powershell.exe with powerline prompt");
 
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut found_glyphs = false;
     let mut found_git_glyph = false;
     let mut found_truecolor = false;
@@ -1269,7 +1276,7 @@ fn live_powershell_conpty_default_powerline_prompt_emits_truecolor_glyphs_and_os
     .expect("update prompt.env to starship");
     session.write_bytes(b"Write-Output 'HOT_RELOAD_CHECK'\r");
 
-    let hot_deadline = Instant::now() + Duration::from_secs(8);
+    let hot_deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_starship_prompt = false;
     while Instant::now() < hot_deadline {
         let snap = session.snapshot();
@@ -1301,6 +1308,7 @@ fn live_powershell_conpty_default_powerline_prompt_emits_truecolor_glyphs_and_os
 
 #[test]
 fn live_powershell_conpty_custom_prefix_and_live_hot_reload() {
+    let _ps_guard = PS_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let hot_dir = std::env::temp_dir().join(format!("lovelyshell-ps5-prefix-{}", Uuid::new_v4()));
     let initial_prompt = PromptConfig {
         style: PromptStyle::Powerline,
@@ -1340,7 +1348,7 @@ fn live_powershell_conpty_custom_prefix_and_live_hot_reload() {
     )
     .expect("spawn powershell.exe with custom prefix");
 
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut saw_star_prefix = false;
     while Instant::now() < deadline {
         if session.shell_integration_active() && session.cwd().is_some() {
@@ -1373,7 +1381,7 @@ fn live_powershell_conpty_custom_prefix_and_live_hot_reload() {
     .expect("update prompt.env prefix to 小爱");
     session.write_bytes(b"Write-Output 'PREFIX_HOT_RELOAD'\r");
 
-    let hot_deadline = Instant::now() + Duration::from_secs(8);
+    let hot_deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_cjk_prefix = false;
     while Instant::now() < hot_deadline {
         let snap = session.snapshot();

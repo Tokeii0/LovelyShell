@@ -115,6 +115,7 @@ pub struct DefaultTerminalStatus {
     pub sparse_package_registered: bool,
     pub com_registry_registered: bool,
     pub is_active_default: bool,
+    pub winx_replaced: bool,
 }
 
 /// Backup of the user's prior `HKCU\Console\%%Startup` delegation settings.
@@ -122,6 +123,24 @@ pub struct DefaultTerminalStatus {
 pub struct StartupDelegationBackup {
     pub delegation_console: Option<String>,
     pub delegation_terminal: Option<String>,
+}
+
+const STAGED_EXTERNAL_MANIFEST_FILE: &str = "staged_external.json";
+
+#[cfg(windows)]
+const LOGO_ASSET_SPECS: &[(&str, u32)] = &[
+    ("Square44x44Logo.png", 44),
+    ("StoreLogo.png", 50),
+    ("Square150x150Logo.png", 150),
+];
+
+/// Tracks files and directories that LovelyShell itself created inside `-ExternalLocation`
+/// (`exe_dir`) so `unregister_sparse_package()` removes only our own staged artifacts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StagedExternalFiles {
+    external_dir: PathBuf,
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
 }
 
 /// Live ConPTY pipes and process handles received from a Windows Default Terminal handoff.
@@ -177,10 +196,9 @@ where
     })
 }
 
-/// Compute the default per-user Named Pipe path used to forward ConPTY handles to the primary instance.
-pub fn default_handoff_pipe_name() -> String {
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-    let sanitized: String = user
+/// Format the per-user handoff Named Pipe path with an explicit elevation flag.
+pub fn format_handoff_pipe_name(username: &str, elevated: bool) -> String {
+    let sanitized: String = username
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -195,7 +213,20 @@ pub fn default_handoff_pipe_name() -> String {
     } else {
         sanitized.as_str()
     };
-    format!(r"\\.\pipe\lovelyshell-handoff-{suffix}")
+    if elevated {
+        format!(r"\\.\pipe\lovelyshell-handoff-{suffix}-admin")
+    } else {
+        format!(r"\\.\pipe\lovelyshell-handoff-{suffix}")
+    }
+}
+
+/// Compute the default per-user Named Pipe path used to forward ConPTY handles to the primary instance.
+///
+/// Elevated (Administrator) processes receive a distinct `-admin` pipe suffix so standard and
+/// elevated instances stay cleanly isolated across Windows integrity levels.
+pub fn default_handoff_pipe_name() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+    format_handoff_pipe_name(&user, crate::desktop::is_current_process_elevated())
 }
 
 /// Normalize a Cargo SemVer (`0.1.0`) into the 4-part MSIX/AppX version quad (`0.1.0.0`).
@@ -876,6 +907,7 @@ mod imp {
             sparse_package_registered: is_sparse_package_registered(),
             com_registry_registered: is_com_registry_registered(),
             is_active_default: is_lovelyshell_active_pair(con.as_deref(), term.as_deref()),
+            winx_replaced: crate::winx::is_winx_menu_replaced(),
         }
     }
 
@@ -978,9 +1010,13 @@ mod imp {
         Ok(())
     }
 
-    fn run_hidden_powershell(script: &str) -> Result<()> {
+    fn run_hidden_powershell(script: &str) -> std::result::Result<(), String> {
+        // Wrap in try/catch + `-OutputFormat Text` so stderr never emits `#< CLIXML` noise.
+        let wrapped = format!(
+            "try {{ $ErrorActionPreference = 'Stop'; {script} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+        );
         // UTF-16LE Base64 `-EncodedCommand` avoids all quoting & GBK codepage issues in PS 5.1.
-        let utf16_bytes: Vec<u8> = script
+        let utf16_bytes: Vec<u8> = wrapped
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
@@ -990,6 +1026,8 @@ mod imp {
             .args([
                 "-NoProfile",
                 "-NonInteractive",
+                "-OutputFormat",
+                "Text",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-EncodedCommand",
@@ -997,18 +1035,18 @@ mod imp {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|e| WinError::DefaultTerminal(format!("启动 PowerShell 失败: {e}")))?;
+            .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
 
         if output.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr);
             let detail = stderr
                 .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("执行失败")
-                .trim();
-            Err(WinError::DefaultTerminal(detail.to_string()))
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("#< CLIXML"))
+                .unwrap_or("执行失败");
+            Err(detail.to_string())
         }
     }
 
@@ -1048,6 +1086,113 @@ mod imp {
         out
     }
 
+    fn staged_external_manifest_path(staging_root: &Path) -> PathBuf {
+        staging_root.join(STAGED_EXTERNAL_MANIFEST_FILE)
+    }
+
+    fn path_eq_ci(a: &Path, b: &Path) -> bool {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+
+    fn contains_path_ci(list: &[PathBuf], candidate: &Path) -> bool {
+        list.iter().any(|p| path_eq_ci(p, candidate))
+    }
+
+    /// Best-effort stage `OpenConsoleProxy.dll` and `Assets/*.png` into `exe_dir`
+    /// (`-ExternalLocation`) because WinRT `Package.Logo` and `AppInfo.DisplayInfo.GetLogo`
+    /// resolve relative asset paths against `EffectiveExternalPath` at runtime.
+    ///
+    /// Tracks only files/directories created by LovelyShell in `staged_external.json`. If
+    /// `exe_dir` is read-only (e.g. `Program Files`), degrades gracefully without failing.
+    fn stage_external_assets(
+        staging_root: &Path,
+        exe_dir: &Path,
+        staged_proxy: Option<&Path>,
+    ) -> bool {
+        let manifest_path = staged_external_manifest_path(staging_root);
+        let prior: Option<StagedExternalFiles> = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+        let mut tracked = match prior {
+            Some(prev) if path_eq_ci(&prev.external_dir, exe_dir) => prev,
+            Some(_) => {
+                cleanup_staged_external_files(staging_root);
+                StagedExternalFiles {
+                    external_dir: exe_dir.to_path_buf(),
+                    created_files: Vec::new(),
+                    created_dirs: Vec::new(),
+                }
+            }
+            None => StagedExternalFiles {
+                external_dir: exe_dir.to_path_buf(),
+                created_files: Vec::new(),
+                created_dirs: Vec::new(),
+            },
+        };
+
+        // 1. Copy `OpenConsoleProxy.dll` into `exe_dir` if writable and either missing or owned.
+        let ext_proxy = exe_dir.join("OpenConsoleProxy.dll");
+        if let Some(src_proxy) = staged_proxy {
+            let proxy_owned = contains_path_ci(&tracked.created_files, &ext_proxy);
+            let proxy_existed = ext_proxy.exists();
+            if (!proxy_existed || proxy_owned) && fs::copy(src_proxy, &ext_proxy).is_ok() && !proxy_owned {
+                tracked.created_files.push(ext_proxy.clone());
+            }
+        }
+
+        // 2. Stage `Assets/*.png` into `exe_dir\Assets\` so `AppInfo.DisplayInfo.GetLogo` resolves.
+        let ext_assets_dir = exe_dir.join("Assets");
+        let dir_owned = contains_path_ci(&tracked.created_dirs, &ext_assets_dir);
+        let dir_existed = ext_assets_dir.is_dir();
+        if fs::create_dir_all(&ext_assets_dir).is_ok() {
+            if !dir_existed && !dir_owned {
+                tracked.created_dirs.push(ext_assets_dir.clone());
+            }
+            let src_assets_dir = staging_root.join("Assets");
+            for &(file_name, _) in LOGO_ASSET_SPECS {
+                let src = src_assets_dir.join(file_name);
+                if !src.is_file() {
+                    continue;
+                }
+                let dst = ext_assets_dir.join(file_name);
+                let file_owned = contains_path_ci(&tracked.created_files, &dst);
+                let file_existed = dst.exists();
+                if (!file_existed || file_owned) && fs::copy(&src, &dst).is_ok() && !file_owned {
+                    tracked.created_files.push(dst);
+                }
+            }
+        }
+
+        if tracked.created_files.is_empty() && tracked.created_dirs.is_empty() {
+            let _ = fs::remove_file(&manifest_path);
+        } else if let Ok(json) = serde_json::to_string_pretty(&tracked) {
+            let _ = fs::write(&manifest_path, json);
+        }
+
+        ext_proxy.is_file()
+    }
+
+    /// Clean up only the files and (now-empty) directories recorded in `staged_external.json`.
+    fn cleanup_staged_external_files(staging_root: &Path) {
+        let manifest_path = staged_external_manifest_path(staging_root);
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            return;
+        };
+        if let Ok(tracked) = serde_json::from_str::<StagedExternalFiles>(&raw) {
+            for file in &tracked.created_files {
+                let _ = fs::remove_file(file);
+            }
+            // Non-recursive `remove_dir` removes only completely empty directories we created,
+            // guaranteeing we never disturb unrelated user or installer files.
+            for dir in tracked.created_dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+        let _ = fs::remove_file(&manifest_path);
+    }
+
     pub fn register_sparse_package(exe_path: &Path) -> Result<()> {
         if !exe_path.is_file() {
             return Err(WinError::DefaultTerminal("程序路径无效".into()));
@@ -1078,18 +1223,14 @@ mod imp {
         fs::create_dir_all(&assets_dir)?;
         fs::create_dir_all(&public_dir)?;
 
-        write_logo_png(&assets_dir.join("Square44x44Logo.png"), 44)?;
-        write_logo_png(&assets_dir.join("StoreLogo.png"), 50)?;
-        write_logo_png(&assets_dir.join("Square150x150Logo.png"), 150)?;
-
-        // `<com:ProxyStub Path="OpenConsoleProxy.dll">` resolves relative to `ExternalLocation`.
-        // Copy into `exe_dir` if writable; if read-only (e.g. Program Files), fall back cleanly to
-        // HKCU ProxyStub registration so `Add-AppxPackage` still succeeds without elevation.
-        let ext_proxy = exe_dir.join("OpenConsoleProxy.dll");
-        if !ext_proxy.is_file() {
-            let _ = fs::copy(&staged_proxy, &ext_proxy);
+        for &(file_name, size) in LOGO_ASSET_SPECS {
+            write_logo_png(&assets_dir.join(file_name), size)?;
         }
-        let include_com_interface = ext_proxy.is_file();
+
+        // Copy `OpenConsoleProxy.dll` and `Assets/*.png` into `exe_dir` (`-ExternalLocation`)
+        // when writable so both `<com:ProxyStub>` and WinRT `AppInfo.DisplayInfo.GetLogo` resolve
+        // at runtime; if read-only (e.g. Program Files), fall back cleanly without failing.
+        let include_com_interface = stage_external_assets(&dir, exe_dir, Some(&staged_proxy));
 
         let version_quad = format_appx_version_quad(CURRENT_VERSION);
         let manifest_xml = build_sparse_appx_manifest(
@@ -1101,8 +1242,12 @@ mod imp {
         let manifest_path = dir.join("AppxManifest.xml");
         fs::write(&manifest_path, manifest_xml.as_bytes())?;
 
+        // Remove any prior registration first so relocating portable `lovelyshell.exe` to a new
+        // `-ExternalLocation` never fails with `0x80073D0B` ("already installed with a different
+        // external location").
         let script = format!(
-            "$ErrorActionPreference = 'Stop'; Add-AppxPackage -Register {} -ExternalLocation {}",
+            "Get-AppxPackage -Name {} | Remove-AppxPackage; Add-AppxPackage -Register {} -ExternalLocation {}",
+            ps_single_quote(SPARSE_PACKAGE_NAME),
             ps_single_quote(&manifest_path.to_string_lossy()),
             ps_single_quote(&exe_dir.to_string_lossy()),
         );
@@ -1120,7 +1265,7 @@ mod imp {
 
         if is_sparse_package_registered() {
             let script = format!(
-                "$ErrorActionPreference = 'Stop'; Get-AppxPackage -Name {} | Remove-AppxPackage",
+                "Get-AppxPackage -Name {} | Remove-AppxPackage",
                 ps_single_quote(SPARSE_PACKAGE_NAME),
             );
             run_hidden_powershell(&script).map_err(|err| {
@@ -1128,6 +1273,7 @@ mod imp {
             })?;
         }
 
+        cleanup_staged_external_files(&staging_dir());
         unregister_hkcu_com_and_proxy();
         Ok(())
     }
@@ -2290,6 +2436,99 @@ mod imp {
         use super::*;
         use windows_sys::Win32::Foundation::{SysAllocStringLen, SysFreeString};
 
+        pub fn stage_external_assets_for_test(
+            staging_root: &Path,
+            exe_dir: &Path,
+            staged_proxy: Option<&Path>,
+        ) -> bool {
+            stage_external_assets(staging_root, exe_dir, staged_proxy)
+        }
+
+        pub fn cleanup_staged_external_files_for_test(staging_root: &Path) {
+            cleanup_staged_external_files(staging_root);
+        }
+
+        pub fn query_live_app_extension_logo_bytes(package_name: &str) -> Result<u64> {
+            let ps = format!(
+                r#"$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.ApplicationModel.AppExtensions.AppExtensionCatalog, Windows.ApplicationModel.AppExtensions, ContentType=WindowsRuntime]
+$cat = [Windows.ApplicationModel.AppExtensions.AppExtensionCatalog]::Open('com.microsoft.windows.terminal.host')
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
+function Await($op, $t) {{ $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(); $task.Result }}
+$exts = Await ($cat.FindAllAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.ApplicationModel.AppExtensions.AppExtension]])
+$ext = $exts | Where-Object {{ $_.Package.Id.Name -eq {pkg} }} | Select-Object -First 1
+if ($null -eq $ext) {{ throw 'AppExtension not found' }}
+$logo = $ext.AppInfo.DisplayInfo.GetLogo([Windows.Foundation.Size]::new(44, 44))
+$stream = Await ($logo.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+try {{ Write-Output $stream.Size }} finally {{ $stream.Dispose() }}"#,
+                pkg = ps_single_quote(package_name),
+            );
+            let utf16_bytes: Vec<u8> = ps.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let encoded = base64_encode(&utf16_bytes);
+            let out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &encoded,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(WinError::DefaultTerminal(err));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout
+                .lines()
+                .rev()
+                .find_map(|l| l.trim().parse::<u64>().ok())
+                .ok_or_else(|| WinError::DefaultTerminal(format!("无法解析图标字节数: {stdout}")))
+        }
+
+        pub fn query_registered_sparse_exe_path(package_name: &str) -> Option<PathBuf> {
+            let ps = format!(
+                r#"Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Management.Deployment.PackageManager, Windows.Management.Deployment, ContentType=WindowsRuntime]
+$pm = [Windows.Management.Deployment.PackageManager]::new()
+$p = $pm.FindPackagesForUser('') | Where-Object {{ $_.Id.Name -eq {pkg} }} | Select-Object -First 1
+if ($null -eq $p -or [string]::IsNullOrEmpty($p.EffectiveExternalPath)) {{ exit 0 }}
+$m = Join-Path $p.InstalledPath 'AppxManifest.xml'
+if (!(Test-Path $m)) {{ exit 0 }}
+[xml]$xml = Get-Content $m -Raw
+$exe = ($xml.Package.Applications.Application | Select-Object -First 1).Executable
+if ($exe) {{ Write-Output (Join-Path $p.EffectiveExternalPath $exe) }}"#,
+                pkg = ps_single_quote(package_name),
+            );
+            let utf16_bytes: Vec<u8> = ps.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let encoded = base64_encode(&utf16_bytes);
+            let out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &encoded,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())?
+                .to_string();
+            let p = PathBuf::from(line);
+            p.is_file().then_some(p)
+        }
+
         pub fn invoke_inproc_v3_handoff(
             title: &str,
             cols: u32,
@@ -2650,6 +2889,20 @@ mod tests {
             Some(CLSID_DEFAULT_DELEGATION_STR),
             Some(LOVELYSHELL_TERMINAL_CLSID_STR),
         ));
+
+        assert_eq!(
+            format_handoff_pipe_name("Alice", false),
+            r"\\.\pipe\lovelyshell-handoff-alice"
+        );
+        assert_eq!(
+            format_handoff_pipe_name("Alice", true),
+            r"\\.\pipe\lovelyshell-handoff-alice-admin"
+        );
+        let active_pipe = default_handoff_pipe_name();
+        assert_eq!(
+            active_pipe.ends_with("-admin"),
+            crate::desktop::is_current_process_elevated()
+        );
     }
 
     #[cfg(windows)]
@@ -2794,9 +3047,98 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn external_asset_staging_tracks_and_cleans_only_owned_files() {
+        let base = std::env::temp_dir().join(format!(
+            "lovelyshell_ext_stage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let staging_root = base.join("defterm");
+        let staging_assets = staging_root.join("Assets");
+        let exe_dir = base.join("app_dir");
+        std::fs::create_dir_all(&staging_assets).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        let fake_proxy = staging_root.join("OpenConsoleProxy.dll");
+        std::fs::write(&fake_proxy, b"fake-proxy-v1").unwrap();
+        for &(name, _) in LOGO_ASSET_SPECS {
+            std::fs::write(staging_assets.join(name), format!("png-{name}")).unwrap();
+        }
+
+        // Case 1: Clean exe_dir -> creates Assets/*.png + OpenConsoleProxy.dll + staged_external.json.
+        assert!(imp::test_support::stage_external_assets_for_test(
+            &staging_root,
+            &exe_dir,
+            Some(&fake_proxy),
+        ));
+        assert!(exe_dir.join("OpenConsoleProxy.dll").is_file());
+        for &(name, _) in LOGO_ASSET_SPECS {
+            assert!(exe_dir.join("Assets").join(name).is_file());
+        }
+        let manifest_path = staging_root.join(STAGED_EXTERNAL_MANIFEST_FILE);
+        assert!(manifest_path.is_file());
+
+        // Case 2: Re-registering in the same exe_dir refreshes our owned assets without forgetting ownership.
+        std::fs::write(staging_assets.join("StoreLogo.png"), b"png-StoreLogo-v2").unwrap();
+        assert!(imp::test_support::stage_external_assets_for_test(
+            &staging_root,
+            &exe_dir,
+            Some(&fake_proxy),
+        ));
+        assert_eq!(
+            std::fs::read(exe_dir.join("Assets").join("StoreLogo.png")).unwrap(),
+            b"png-StoreLogo-v2"
+        );
+
+        // Case 3: Cleanup deletes our 4 staged files AND removes now-empty Assets dir + manifest.
+        imp::test_support::cleanup_staged_external_files_for_test(&staging_root);
+        assert!(!exe_dir.join("OpenConsoleProxy.dll").exists());
+        assert!(!exe_dir.join("Assets").exists());
+        assert!(!manifest_path.exists());
+
+        // Case 4: Pre-existing non-LovelyShell files inside exe_dir\Assets\ are NEVER overwritten or deleted.
+        let pre_assets = exe_dir.join("Assets");
+        std::fs::create_dir_all(&pre_assets).unwrap();
+        let pre_logo = pre_assets.join("StoreLogo.png");
+        let unrelated = pre_assets.join("user_keep.txt");
+        std::fs::write(&pre_logo, b"installer-owned-logo").unwrap();
+        std::fs::write(&unrelated, b"keep-me").unwrap();
+
+        assert!(imp::test_support::stage_external_assets_for_test(
+            &staging_root,
+            &exe_dir,
+            Some(&fake_proxy),
+        ));
+        // Pre-existing StoreLogo.png remains untouched, while missing logos are staged.
+        assert_eq!(std::fs::read(&pre_logo).unwrap(), b"installer-owned-logo");
+        assert!(pre_assets.join("Square44x44Logo.png").is_file());
+        assert!(pre_assets.join("Square150x150Logo.png").is_file());
+
+        imp::test_support::cleanup_staged_external_files_for_test(&staging_root);
+        assert!(!exe_dir.join("OpenConsoleProxy.dll").exists());
+        assert!(!pre_assets.join("Square44x44Logo.png").exists());
+        assert!(!pre_assets.join("Square150x150Logo.png").exists());
+        assert_eq!(std::fs::read(&pre_logo).unwrap(), b"installer-owned-logo");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep-me");
+        assert!(pre_assets.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore = "mutates live Win11 Sparse Package & HKCU; run explicitly with -- --ignored"]
     fn live_win11_sparse_package_and_default_terminal_roundtrip() {
-        let (orig_con, orig_term) = imp::read_startup_delegation();
+        let orig_startup = imp::read_startup_delegation();
+        let orig_was_active =
+            is_lovelyshell_active_pair(orig_startup.0.as_deref(), orig_startup.1.as_deref());
+        let orig_backup_bytes = std::fs::read(startup_backup_path()).ok();
+        let prev_registered_exe =
+            imp::test_support::query_registered_sparse_exe_path(SPARSE_PACKAGE_NAME);
+
         let tmp_dir = std::env::temp_dir().join(format!(
             "lovelyshell_defterm_live_{}",
             std::process::id()
@@ -2809,18 +3151,40 @@ mod tests {
 
         struct CleanupGuard {
             tmp_dir: PathBuf,
+            prev_registered_exe: Option<PathBuf>,
+            orig_was_active: bool,
+            orig_backup_bytes: Option<Vec<u8>>,
         }
         impl Drop for CleanupGuard {
             fn drop(&mut self) {
                 let _ = restore_default_terminal();
                 let _ = unregister_sparse_package();
-                let _ = std::fs::remove_dir_all(staging_dir());
                 let _ = std::fs::remove_dir_all(&self.tmp_dir);
+                if let Some(ref prev_exe) = self.prev_registered_exe {
+                    let _ = register_sparse_package(prev_exe);
+                    if self.orig_was_active {
+                        let _ = set_as_default_terminal(prev_exe);
+                    }
+                    if let Some(ref bytes) = self.orig_backup_bytes {
+                        let _ = std::fs::write(startup_backup_path(), bytes);
+                    }
+                } else {
+                    let _ = std::fs::remove_dir_all(staging_dir());
+                }
             }
         }
         let _guard = CleanupGuard {
             tmp_dir: tmp_dir.clone(),
+            prev_registered_exe: prev_registered_exe.clone(),
+            orig_was_active,
+            orig_backup_bytes,
         };
+
+        // Establish a non-LovelyShell baseline before testing set/restore roundtrip.
+        if orig_was_active {
+            restore_default_terminal().expect("temporary restore before test");
+        }
+        let baseline_pair = imp::read_startup_delegation();
 
         register_sparse_package(&tmp_exe).expect("register_sparse_package must succeed");
         let after_reg = query_default_terminal_status();
@@ -2829,19 +3193,34 @@ mod tests {
         assert!(after_reg.sparse_package_registered);
         assert!(after_reg.com_registry_registered);
 
+        // Verify ExternalLocation Assets were staged AND live WinRT `AppInfo.DisplayInfo.GetLogo`
+        // resolves with >0 PNG bytes (exact path used by Win11 Settings Default Terminal dropdown).
+        for &(name, _) in LOGO_ASSET_SPECS {
+            assert!(tmp_dir.join("Assets").join(name).is_file());
+        }
+        let logo_bytes = imp::test_support::query_live_app_extension_logo_bytes(SPARSE_PACKAGE_NAME)
+            .expect("WinRT AppInfo.DisplayInfo.GetLogo(44,44) must succeed");
+        println!("WinRT AppInfo.DisplayInfo.GetLogo(44,44) OK: {logo_bytes} bytes");
+        assert!(
+            logo_bytes > 0,
+            "WinRT GetLogo stream must be non-empty, got {logo_bytes}"
+        );
+
         set_as_default_terminal(&tmp_exe).expect("set_as_default_terminal must succeed");
         let after_set = query_default_terminal_status();
         assert!(after_set.is_active_default);
 
         restore_default_terminal().expect("restore_default_terminal must succeed");
         let restored_pair = imp::read_startup_delegation();
-        assert_eq!(restored_pair, (orig_con.clone(), orig_term.clone()));
+        assert_eq!(restored_pair, baseline_pair);
 
         unregister_sparse_package().expect("unregister_sparse_package must succeed");
         let after_unreg = query_default_terminal_status();
         assert!(!after_unreg.sparse_package_registered);
         assert!(!after_unreg.com_registry_registered);
         assert!(!after_unreg.is_active_default);
-        assert_eq!(imp::read_startup_delegation(), (orig_con, orig_term));
+        assert!(!tmp_dir.join("Assets").exists());
+        assert!(!tmp_dir.join("OpenConsoleProxy.dll").exists());
+        assert_eq!(imp::read_startup_delegation(), baseline_pair);
     }
 }

@@ -2231,6 +2231,7 @@ fn render_desktop_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTok
     let dt_busy = state.default_terminal.busy;
     let dt_registered = state.default_terminal.sparse_package_registered;
     let dt_default = state.default_terminal.is_active_default;
+    let dt_winx = state.default_terminal.winx_replaced;
     let dt_feedback = state.default_terminal.feedback.clone();
     let dt_feedback_err = state.default_terminal.feedback_is_error;
 
@@ -2316,6 +2317,43 @@ fn render_desktop_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTok
             {
                 state.pending_default_terminal_action =
                     Some(DefaultTerminalAction::SetAsDefault);
+            }
+        });
+    });
+
+    setting_row(ui, "Win+X 菜单", tokens, |ui| {
+        ui.row().gap(8).items_center().children(|ui| {
+            ui.text(if dt_winx { "已替换" } else { "系统默认" })
+                .text_size(12)
+                .text_color(if dt_winx {
+                    tokens.success
+                } else {
+                    tokens.fg_muted
+                });
+            if dt_winx {
+                if ui
+                    .button("恢复默认")
+                    .icon(IconName::RotateCcw)
+                    .outline()
+                    .small()
+                    .disabled(dt_busy)
+                    .clicked()
+                    && !dt_busy
+                {
+                    state.pending_default_terminal_action =
+                        Some(DefaultTerminalAction::RestoreWinXMenu);
+                }
+            } else if ui
+                .button("替换菜单")
+                .icon(IconName::Menu)
+                .outline()
+                .small()
+                .disabled(dt_busy)
+                .clicked()
+                && !dt_busy
+            {
+                state.pending_default_terminal_action =
+                    Some(DefaultTerminalAction::ReplaceWinXMenu);
             }
         });
     });

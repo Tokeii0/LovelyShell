@@ -1062,14 +1062,21 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
     h.frame();
 
     // Scroll right settings pane down so the `默认终端` section is fully in view.
-    h.scroll_at((680.0, 380.0), 0.0, 360.0);
+    h.scroll_at((680.0, 380.0), 0.0, 420.0);
     h.frame();
 
     assert!(h.find(Role::Label, "默认终端").is_some());
     assert!(h.find(Role::Label, "未注册").is_some());
-    assert!(h.find(Role::Label, "系统默认").is_some());
+    assert_eq!(
+        h.all(Role::Label)
+            .iter()
+            .filter(|el| el.name() == Some("系统默认"))
+            .count(),
+        2
+    );
+    assert!(h.find(Role::Label, "Win+X 菜单").is_some());
 
-    // 1. Unregistered / system default -> `注册到列表`, `系统设置`, `设为默认` emit exact actions.
+    // 1. Unregistered / system default -> `注册到列表`, `系统设置`, `设为默认`, `替换菜单` emit exact actions.
     h.click(Role::Button, "注册到列表");
     assert_eq!(
         h.app.state.take_default_terminal_action(),
@@ -1089,7 +1096,14 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
         Some(DefaultTerminalAction::SetAsDefault)
     );
 
-    // 2. Registered & active default -> labels flip to `已注册` / `已接管` + `注销` / `恢复默认` + feedback line.
+    h.click(Role::Button, "替换菜单");
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        Some(DefaultTerminalAction::ReplaceWinXMenu)
+    );
+
+    // 2. Registered, active default, & Win+X replaced -> labels flip to `已注册` / `已接管` / `已替换`
+    //    with `注销` / `恢复默认` (default) / `恢复默认` (Win+X) + feedback line.
     h.app
         .state
         .set_default_terminal_status(DefaultTerminalViewStatus {
@@ -1098,16 +1112,18 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
             sparse_package_registered: true,
             com_registry_registered: true,
             is_active_default: true,
+            winx_replaced: true,
             busy: false,
             feedback: Some("已设为默认终端".into()),
             feedback_is_error: false,
         });
     h.frame();
-    h.scroll_at((680.0, 380.0), 0.0, 120.0);
+    h.scroll_at((680.0, 380.0), 0.0, 140.0);
     h.frame();
 
     assert!(h.find(Role::Label, "已注册").is_some());
     assert!(h.find(Role::Label, "已接管").is_some());
+    assert!(h.find(Role::Label, "已替换").is_some());
     assert!(h.find(Role::Label, "已设为默认终端").is_some());
 
     h.click(Role::Button, "注销");
@@ -1116,13 +1132,29 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
         Some(DefaultTerminalAction::UnregisterSparsePackage)
     );
 
-    h.click(Role::Button, "恢复默认");
+    let mut restore_btns: Vec<_> = h
+        .all(Role::Button)
+        .into_iter()
+        .filter(|el| el.name() == Some("恢复默认"))
+        .collect();
+    restore_btns.sort_by(|a, b| a.rect().y.total_cmp(&b.rect().y));
+    assert_eq!(
+        restore_btns.len(),
+        2,
+        "expected two `恢复默认` buttons (默认接管 and Win+X 菜单)"
+    );
+    h.click_at(restore_btns[0].center());
     assert_eq!(
         h.app.state.take_default_terminal_action(),
         Some(DefaultTerminalAction::RestoreDefault)
     );
+    h.click_at(restore_btns[1].center());
+    assert_eq!(
+        h.app.state.take_default_terminal_action(),
+        Some(DefaultTerminalAction::RestoreWinXMenu)
+    );
 
-    // 3. Busy state disables buttons and blocks duplicate actions; error feedback renders cleanly.
+    // 3. Busy state disables all buttons (including Win+X) and blocks duplicate actions.
     h.app
         .state
         .set_default_terminal_status(DefaultTerminalViewStatus {
@@ -1131,6 +1163,7 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
             sparse_package_registered: false,
             com_registry_registered: false,
             is_active_default: false,
+            winx_replaced: false,
             busy: true,
             feedback: Some("需开启开发者模式".into()),
             feedback_is_error: true,
@@ -1142,9 +1175,11 @@ fn cpui_test_settings_desktop_default_terminal_controls() {
     h.click_at(reg_btn.center());
     let set_btn = h.get(Role::Button, "设为默认");
     h.click_at(set_btn.center());
+    let winx_btn = h.get(Role::Button, "替换菜单");
+    h.click_at(winx_btn.center());
     assert_eq!(
         h.app.state.take_default_terminal_action(),
         None,
-        "busy state must disable default terminal action buttons"
+        "busy state must disable default terminal & Win+X action buttons"
     );
 }

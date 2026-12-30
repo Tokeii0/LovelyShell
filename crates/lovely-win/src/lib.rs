@@ -7,6 +7,7 @@
 //! - Native Win32 CPU/memory resource sampler (`sysmon`)
 //! - GitHub Releases auto-updater with SHA-256 verification (`updater`)
 //! - Windows 11 Default Terminal (`ITerminalHandoff3` COM + Sparse Package + IPC) (`default_terminal`)
+//! - Windows 11 `Win + X` Terminal shortcut replacement & Explorer refresh (`winx`)
 
 pub mod default_terminal;
 pub mod desktop;
@@ -17,6 +18,7 @@ pub mod notify;
 pub mod shell_open;
 pub mod sysmon;
 pub mod updater;
+pub mod winx;
 
 /// Crate identifier.
 pub const CRATE_NAME: &str = "lovely-win";
@@ -30,17 +32,19 @@ pub use default_terminal::{
     OPENCONSOLE_PROXY_STUB_CLSID_RAW, OPENCONSOLE_PROXY_STUB_CLSID_STR, SPARSE_PACKAGE_NAME,
     SPARSE_PACKAGE_PUBLISHER, StartupDelegationBackup, TerminalStartupInfo,
     build_sparse_appx_manifest, default_handoff_pipe_name, discover_console_host,
-    format_appx_version_quad, forward_handoff_to_pipe, is_com_handoff_invocation,
-    is_lovelyshell_active_pair, open_windows_default_terminal_settings,
-    parse_console_host_clsid_from_manifest, query_default_terminal_status, register_sparse_package,
-    resolve_restore_delegation_values, restore_default_terminal, run_com_handoff_entrypoint,
-    set_as_default_terminal, unregister_sparse_package,
+    format_appx_version_quad, format_handoff_pipe_name, forward_handoff_to_pipe,
+    is_com_handoff_invocation, is_lovelyshell_active_pair,
+    open_windows_default_terminal_settings, parse_console_host_clsid_from_manifest,
+    query_default_terminal_status, register_sparse_package, resolve_restore_delegation_values,
+    restore_default_terminal, run_com_handoff_entrypoint, set_as_default_terminal,
+    unregister_sparse_package,
 };
 pub use desktop::{
-    DEFAULT_APP_ID, GlobalHotkeyManager, HotkeyEvent, SingleInstanceActivation,
+    ADMIN_APP_ID, DEFAULT_APP_ID, GlobalHotkeyManager, HotkeyEvent, SingleInstanceActivation,
     SingleInstanceGuard, SingleInstanceOutcome, TrayEvent, TrayManager, app_icon_bitmap,
-    app_icon_small_bitmap, build_tray_menu, generate_tray_icon_bitmap, generate_tray_icon_rgba,
-    parse_quake_hotkey, toggle_window_visibility,
+    app_icon_small_bitmap, build_tray_menu, effective_app_id, generate_tray_icon_bitmap,
+    generate_tray_icon_rgba, is_current_process_elevated, parse_quake_hotkey,
+    toggle_window_visibility,
 };
 pub use discovery::{
     discover_shells, parse_ssh_config, parse_ssh_config_str, parse_wsl_distro_list,
@@ -64,4 +68,12 @@ pub use updater::{
     UpdateCheckOutcome, UpdateDownloadEvent, UpdaterWakeup, apply_staged_update_and_relaunch,
     build_apply_update_script, check_latest_release_async, download_and_verify_async,
     is_newer_version, parse_semver, parse_sha256sums, sha256_file_hex, sha256_hex,
+};
+pub use winx::{
+    WINX_ADMIN_LABEL, WINX_ADMIN_LNK, WINX_HASH_SALT, WINX_NORMAL_LABEL, WINX_NORMAL_LNK,
+    build_updated_desktop_ini, compute_winx_hash, compute_winx_hash_with_env,
+    decode_desktop_ini_bytes, encode_desktop_ini_utf16le, generalize_winx_target_path,
+    is_winx_menu_replaced, is_winx_menu_replaced_in, is_winx_terminal_slot_lnk,
+    normalize_shortcut_target_path, replace_winx_menu, replace_winx_menu_in,
+    restart_explorer_smoothly, restore_winx_menu, restore_winx_menu_in,
 };

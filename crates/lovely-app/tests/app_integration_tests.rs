@@ -854,6 +854,8 @@ fn auto_update_cancel_download_restores_available_phase_cleanly() {
 
     let release_server = Arc::new(AtomicBool::new(false));
     let release_server_clone = Arc::clone(&release_server);
+    let download_connected = Arc::new(AtomicBool::new(false));
+    let download_connected_clone = Arc::clone(&download_connected);
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow mock updater");
     let addr = listener.local_addr().unwrap();
@@ -880,6 +882,7 @@ fn auto_update_cancel_download_restores_available_phase_cleanly() {
         let _ = s2.write_all(header.as_bytes());
         let _ = s2.write_all(&[0x55u8; 1024]);
         let _ = s2.flush();
+        download_connected_clone.store(true, Ordering::Release);
         let wait_deadline = Instant::now() + Duration::from_secs(5);
         while !release_server_clone.load(Ordering::Acquire) && Instant::now() < wait_deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -903,8 +906,17 @@ fn auto_update_cancel_download_restores_available_phase_cleanly() {
     }
     assert!(h.find(Role::Button, "下载并更新").is_some());
 
-    // Start slow download -> `取消` button appears while downloading.
+    // Start slow download and wait until the background downloader is actively streaming bytes.
     h.click(Role::Button, "下载并更新");
+    let conn_deadline = Instant::now() + Duration::from_secs(5);
+    while !download_connected.load(Ordering::Acquire) && Instant::now() < conn_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        h.frame();
+    }
+    assert!(
+        download_connected.load(Ordering::Acquire),
+        "background download thread must connect to mock server before cancellation"
+    );
     h.frame();
     assert!(
         h.find(Role::Button, "取消").is_some(),
@@ -1397,7 +1409,7 @@ fn export_visual_screenshots_when_requested() {
     )
     .expect("save 23");
 
-    // 24: Dark `薄雾暮色` Settings -> `桌面` showing `更新` and `默认终端` sections cleanly
+    // 24: Dark `薄雾暮色` Settings -> `桌面` showing `更新` and all 3 `默认终端` rows (`系统列表`, `默认接管`, `Win+X 菜单`)
     let mut h_dt = make_demo_harness("mist-dusk");
     h_dt.app.set_demo_default_terminal_status(DefaultTerminalViewStatus {
         developer_mode_enabled: true,
@@ -1405,13 +1417,14 @@ fn export_visual_screenshots_when_requested() {
         sparse_package_registered: true,
         com_registry_registered: true,
         is_active_default: true,
+        winx_replaced: true,
         busy: false,
         feedback: None,
         feedback_is_error: false,
     });
     h_dt.app.open_settings(SettingsTab::Desktop);
     h_dt.frame();
-    h_dt.scroll_at((680.0, 380.0), 0.0, 360.0);
+    h_dt.scroll_at((680.0, 380.0), 0.0, 480.0);
     h_dt.frame();
     save_snapshot_png(
         h_dt.snapshot(),

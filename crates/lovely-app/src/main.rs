@@ -14,10 +14,10 @@ use lovely_term::sync_prompt_env_file;
 use lovely_ui::app::LovelyApp;
 use lovely_ui::{UiTokens, build_font_set_for};
 use lovely_win::{
-    ComHandoffOutcome, ComServerRegistration, DEFAULT_APP_ID, HandoffPipeServer, IncomingHandoff,
+    ComHandoffOutcome, ComServerRegistration, HandoffPipeServer, IncomingHandoff,
     SingleInstanceGuard, SingleInstanceOutcome, app_icon_bitmap, default_handoff_pipe_name,
-    discover_shells, forward_handoff_to_pipe, is_com_handoff_invocation, parse_ssh_config,
-    run_com_handoff_entrypoint,
+    discover_shells, effective_app_id, forward_handoff_to_pipe, is_com_handoff_invocation,
+    is_current_process_elevated, parse_ssh_config, run_com_handoff_entrypoint,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -80,9 +80,11 @@ fn main() -> Result<()> {
         }
     }
 
-    // 2. Enforce single running instance; secondary launches hand CLI args/CWD (or raced
+    // 2. Enforce single running instance per elevation level (`effective_app_id()` isolates
+    //    elevated vs standard instances); secondary launches hand CLI args/CWD (or raced
     //    cold-start COM handoffs) to primary and exit cleanly.
-    let single_instance = match SingleInstanceGuard::acquire_default() {
+    let app_id = effective_app_id();
+    let single_instance = match SingleInstanceGuard::acquire(app_id) {
         Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
         Ok(SingleInstanceOutcome::ForwardedToExisting) => {
             if let Some(mut handoff) = initial_handoff.take() {
@@ -138,9 +140,14 @@ fn main() -> Result<()> {
     let win_h = cfg.window.height.clamp(480.0, 2160.0);
 
     let has_initial_handoff = initial_handoff.is_some();
+    let window_title = if is_current_process_elevated() {
+        "LovelyShell (管理员)"
+    } else {
+        "LovelyShell"
+    };
 
-    let options = Options::new("LovelyShell")
-        .app_id(DEFAULT_APP_ID)
+    let options = Options::new(window_title)
+        .app_id(app_id)
         .size(win_w, win_h)
         .min_size(760, 480)
         .centered()

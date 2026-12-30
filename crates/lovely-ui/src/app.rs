@@ -32,13 +32,14 @@ use lovely_term::{
     sync_prompt_env_file,
 };
 use lovely_win::{
-    CURRENT_VERSION, DEFAULT_APP_ID, DefaultTerminalStatus, GlobalHotkeyManager, HotkeyEvent,
-    IncomingHandoff, NotificationManager, ReleaseInfo, SingleInstanceGuard, SystemMetrics,
-    SystemMetricsSampler, TrayEvent, TrayManager, UpdateCheckOutcome, UpdateDownloadEvent,
+    CURRENT_VERSION, DefaultTerminalStatus, GlobalHotkeyManager, HotkeyEvent, IncomingHandoff,
+    NotificationManager, ReleaseInfo, SingleInstanceGuard, SystemMetrics, SystemMetricsSampler,
+    TrayEvent, TrayManager, UpdateCheckOutcome, UpdateDownloadEvent,
     apply_staged_update_and_relaunch, apply_window_appearance, check_latest_release_async,
-    download_and_verify_async, extract_hwnd, is_com_handoff_invocation, open_file_in_editor,
-    open_url_or_path, open_windows_default_terminal_settings, query_default_terminal_status,
-    register_sparse_package, restore_default_terminal, reveal_in_explorer, set_as_default_terminal,
+    download_and_verify_async, effective_app_id, extract_hwnd, is_com_handoff_invocation,
+    open_file_in_editor, open_url_or_path, open_windows_default_terminal_settings,
+    query_default_terminal_status, register_sparse_package, replace_winx_menu,
+    restore_default_terminal, restore_winx_menu, reveal_in_explorer, set_as_default_terminal,
     toggle_window_visibility, unregister_sparse_package,
 };
 use uuid::Uuid;
@@ -2425,7 +2426,9 @@ impl LovelyApp {
             DefaultTerminalAction::RegisterSparsePackage
             | DefaultTerminalAction::UnregisterSparsePackage
             | DefaultTerminalAction::SetAsDefault
-            | DefaultTerminalAction::RestoreDefault => {
+            | DefaultTerminalAction::RestoreDefault
+            | DefaultTerminalAction::ReplaceWinXMenu
+            | DefaultTerminalAction::RestoreWinXMenu => {
                 if self.default_terminal_rx.is_some() {
                     return;
                 }
@@ -2454,6 +2457,13 @@ impl LovelyApp {
                                 .map(|()| "已设为默认终端".to_string()),
                             DefaultTerminalAction::RestoreDefault => {
                                 restore_default_terminal().map(|()| "已恢复系统默认".to_string())
+                            }
+                            DefaultTerminalAction::ReplaceWinXMenu => std::env::current_exe()
+                                .map_err(lovely_win::WinError::Io)
+                                .and_then(|exe| replace_winx_menu(&exe))
+                                .map(|()| "已替换 Win+X 菜单".to_string()),
+                            DefaultTerminalAction::RestoreWinXMenu => {
+                                restore_winx_menu().map(|()| "已恢复 Win+X 菜单".to_string())
                             }
                             DefaultTerminalAction::OpenWindowsSettings
                             | DefaultTerminalAction::RefreshStatus => Ok(String::new()),
@@ -2501,6 +2511,7 @@ impl LovelyApp {
                         sparse_package_registered: res.status.sparse_package_registered,
                         com_registry_registered: res.status.com_registry_registered,
                         is_active_default: res.status.is_active_default,
+                        winx_replaced: res.status.winx_replaced,
                         busy: false,
                         feedback: res.feedback,
                         feedback_is_error: res.is_error,
@@ -2674,12 +2685,13 @@ impl LovelyApp {
             single.wake_with(waker.clone());
         }
 
-        match TrayManager::new(DEFAULT_APP_ID, waker.clone()) {
+        let app_id = effective_app_id();
+        match TrayManager::new(app_id, waker.clone()) {
             Ok(tray) => self.desktop.tray = Some(tray),
             Err(err) => tracing::debug!(error = %err, "tray init skipped"),
         }
 
-        match GlobalHotkeyManager::new(DEFAULT_APP_ID) {
+        match GlobalHotkeyManager::new(app_id) {
             Ok(mut hk) => {
                 hk.wake_with(waker.clone());
                 if self.config.window.quake_enabled {

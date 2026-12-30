@@ -16,6 +16,64 @@ use crate::error::{Result, WinError};
 /// Default Windows AppUserModelID / desktop identifier for LovelyShell.
 pub const DEFAULT_APP_ID: &str = "com.lovelyshell.app";
 
+/// Separate Windows AppUserModelID / single-instance identifier for elevated (Administrator) runs.
+pub const ADMIN_APP_ID: &str = "com.lovelyshell.app.admin";
+
+/// Returns `true` when the current process is running with an elevated (Administrator) Win32 token.
+///
+/// Cached in a `OnceLock` because process token elevation is immutable for the process lifetime.
+pub fn is_current_process_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(query_current_process_elevated)
+}
+
+/// Returns [`ADMIN_APP_ID`] when running elevated, or [`DEFAULT_APP_ID`] otherwise.
+pub fn effective_app_id() -> &'static str {
+    if is_current_process_elevated() {
+        ADMIN_APP_ID
+    } else {
+        DEFAULT_APP_ID
+    }
+}
+
+#[cfg(windows)]
+fn query_current_process_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: Queries the current process's access token with read-only `TOKEN_QUERY`.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return false;
+    }
+
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned: u32 = 0;
+    // SAFETY: Valid token handle and exact `TOKEN_ELEVATION` output buffer.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    };
+    // SAFETY: Close opened token handle.
+    unsafe { CloseHandle(token) };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+fn query_current_process_elevated() -> bool {
+    false
+}
+
 /// Arguments and working directory forwarded by a secondary launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SingleInstanceActivation {
@@ -641,5 +699,16 @@ mod tests {
         assert_eq!(bmp.size(), (32, 32));
         let bmp16 = generate_tray_icon_bitmap(16).unwrap();
         assert_eq!(bmp16.size(), (16, 16));
+    }
+
+    #[test]
+    fn effective_app_id_matches_elevation_state() {
+        let expected = if is_current_process_elevated() {
+            ADMIN_APP_ID
+        } else {
+            DEFAULT_APP_ID
+        };
+        assert_eq!(effective_app_id(), expected);
+        assert_ne!(DEFAULT_APP_ID, ADMIN_APP_ID);
     }
 }

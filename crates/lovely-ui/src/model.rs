@@ -10,6 +10,7 @@ use lovely_term::{
     DetectedLink, GitStatusInfo, GutterCommandMark, PaneId, SelectionType, Side, SplitAxis,
     SplitterPath,
 };
+pub use lovely_win::SystemMetrics;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------

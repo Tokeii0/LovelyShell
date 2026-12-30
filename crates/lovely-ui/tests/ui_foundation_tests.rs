@@ -1,8 +1,9 @@
 use cpui::{App, Bitmap, ClipboardImage, FontKind, Key, Ui};
 use cpui_test::{Harness, Role, Setup};
+use lovely_ai::ConnectionTestResult;
 use lovely_config::{
-    AppConfig, ColorRgb, KeyAction, PromptStyle, ShellKind, ShellProfile, WallpaperFit,
-    WallpaperScope, builtin_themes, resolve_theme,
+    AiProvider, AppConfig, ColorRgb, KeyAction, PromptStyle, ShellKind, ShellProfile,
+    WallpaperFit, WallpaperScope, builtin_themes, resolve_theme,
 };
 use lovely_ui::command_palette::*;
 use lovely_ui::settings_view::*;
@@ -725,4 +726,128 @@ fn cpui_test_settings_terminal_prompt_controls() {
     ));
     assert!(h.find(Role::Switch, "显示 Git 分支").is_none());
     assert!(h.find(Role::Switch, "Nerd Font 图标").is_none());
+}
+
+#[test]
+fn cpui_test_settings_ai_providers_autocomplete_and_connection_test() {
+    let mut cfg = AppConfig::default();
+    cfg.ai.provider = AiProvider::OpenAiCompatible;
+    cfg.ai.base_url = "https://api.kimi.com/coding/v1".into();
+    cfg.ai.model = "k3.2-flash".into();
+    assert!(cfg.ai.auto_temperature);
+
+    let tokens = UiTokens::from_config(&cfg);
+    let mut state = SettingsState::new(&cfg);
+    state.open_with(&cfg);
+    state.active_tab = SettingsTab::Ai;
+
+    let app = SettingsHarnessApp {
+        state,
+        tokens,
+        actions: Vec::new(),
+    };
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1120, 760)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+    h.frame();
+
+    // 1. Live resolved endpoint preview for Kimi coding endpoint + `#` verbatim mode.
+    assert!(
+        h.find(
+            Role::Label,
+            "→ https://api.kimi.com/coding/v1/chat/completions"
+        )
+        .is_some()
+    );
+    h.app.state.draft.ai.base_url = "https://proxy.example.com/custom#".into();
+    h.frame();
+    assert!(
+        h.find(Role::Label, "→ https://proxy.example.com/custom")
+            .is_some()
+    );
+
+    // 2. Switch provider to Anthropic 兼容 -> resolved endpoint updates to /v1/messages.
+    h.app.state.draft.ai.base_url = "https://api.kimi.com/coding".into();
+    let anthropic_chip = h.get(Role::Label, "Anthropic 兼容");
+    h.click_at(anthropic_chip.center());
+    assert_eq!(
+        h.app.state.draft.ai.provider,
+        AiProvider::AnthropicCompatible
+    );
+    assert!(
+        h.find(Role::Label, "→ https://api.kimi.com/coding/v1/messages")
+            .is_some()
+    );
+
+    // 3. Switch provider to Ollama -> /api/chat.
+    h.app.state.draft.ai.base_url.clear();
+    let ollama_chip = h.get(Role::Label, "Ollama");
+    h.click_at(ollama_chip.center());
+    assert_eq!(h.app.state.draft.ai.provider, AiProvider::Ollama);
+    assert!(
+        h.find(Role::Label, "→ http://127.0.0.1:11434/api/chat")
+            .is_some()
+    );
+
+    // 4. Fetch models button queues FetchModels command; delivering result opens autocomplete dropdown.
+    h.click(Role::Button, "获取模型");
+    assert!(h.app.state.ai_models_loading);
+    assert!(matches!(
+        h.app.state.take_pending_ai_command(),
+        Some(SettingsAiCommand::FetchModels(_))
+    ));
+    h.app.state.set_ai_models_result(Ok(vec![
+        "k3.2-flash".into(),
+        "kimi-for-coding".into(),
+        "qwen2.5-coder".into(),
+    ]));
+    h.frame();
+    assert!(h.app.state.ai_model_dropdown_open);
+
+    // Escape closes model dropdown WITHOUT closing Settings modal or hiding its UI!
+    h.key(Key::Escape);
+    assert!(!h.app.state.ai_model_dropdown_open);
+    assert!(h.app.state.open);
+    assert!(h.find(Role::Label, "设置").is_some());
+
+    // Re-open dropdown via chevron, filter by partial query, and select "kimi-for-coding".
+    h.click(Role::Button, "选择模型");
+    assert!(h.app.state.ai_model_dropdown_open);
+    h.app.state.draft.ai.model = "coding".into();
+    h.frame();
+    let model_row = h.get(Role::Label, "kimi-for-coding");
+    h.click_at(model_row.center());
+    assert_eq!(h.app.state.draft.ai.model, "kimi-for-coding");
+    assert!(!h.app.state.ai_model_dropdown_open);
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.ai.model == "kimi-for-coding"
+    ));
+
+    // 5. Auto-temperature toggle hides slider by default, reveals 0.00..=2.00 slider when turned off.
+    assert!(h.app.state.draft.ai.auto_temperature);
+    assert!(h.find(Role::Slider, "采样温度").is_none());
+    h.click(Role::Switch, "自动温度");
+    assert!(!h.app.state.draft.ai.auto_temperature);
+    assert!(h.find(Role::Slider, "采样温度").is_some());
+
+    // 6. Test connection queues TestConnection command and displays concise result badge.
+    h.click(Role::Button, "测试连接");
+    assert!(h.app.state.ai_test_loading);
+    assert!(matches!(
+        h.app.state.take_pending_ai_command(),
+        Some(SettingsAiCommand::TestConnection(_))
+    ));
+    h.app.state.set_ai_test_result(ConnectionTestResult {
+        ok: true,
+        latency_ms: 142,
+        message: "连接正常 · 142ms".into(),
+        model_count: Some(3),
+    });
+    h.frame();
+    assert!(h.find(Role::Label, "连接正常 · 142ms").is_some());
 }

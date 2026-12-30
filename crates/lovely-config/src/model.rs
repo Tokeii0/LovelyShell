@@ -101,6 +101,10 @@ fn default_ai_temperature() -> f32 {
     0.2
 }
 
+fn default_ai_auto_temperature() -> bool {
+    true
+}
+
 fn default_ai_max_context_lines() -> usize {
     80
 }
@@ -640,15 +644,21 @@ pub fn default_log_highlight_rules() -> Vec<LogHighlightRule> {
 pub enum AiProvider {
     #[default]
     OpenAiCompatible,
+    AnthropicCompatible,
     Ollama,
 }
 
 impl AiProvider {
-    pub const ALL: &'static [Self] = &[Self::OpenAiCompatible, Self::Ollama];
+    pub const ALL: &'static [Self] = &[
+        Self::OpenAiCompatible,
+        Self::AnthropicCompatible,
+        Self::Ollama,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::OpenAiCompatible => "OpenAI 兼容",
+            Self::AnthropicCompatible => "Anthropic 兼容",
             Self::Ollama => "Ollama",
         }
     }
@@ -663,6 +673,8 @@ pub struct AiConfig {
     pub api_key: String,
     #[serde(default = "default_ai_model")]
     pub model: String,
+    #[serde(default = "default_ai_auto_temperature")]
+    pub auto_temperature: bool,
     #[serde(default = "default_ai_temperature")]
     pub temperature: f32,
     #[serde(default = "default_true")]
@@ -682,6 +694,7 @@ impl Default for AiConfig {
             base_url: String::new(),
             api_key: String::new(),
             model: default_ai_model(),
+            auto_temperature: default_ai_auto_temperature(),
             temperature: default_ai_temperature(),
             include_terminal_context: true,
             max_context_lines: default_ai_max_context_lines(),
@@ -692,13 +705,19 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
-    /// Resolve API key from config first, then `LOVELYSHELL_AI_API_KEY`, then `OPENAI_API_KEY`.
+    /// Resolve API key from config first, then provider-appropriate environment variables.
     pub fn effective_api_key(&self) -> Option<String> {
         let trimmed = self.api_key.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
-        for env_key in ["LOVELYSHELL_AI_API_KEY", "OPENAI_API_KEY"] {
+        let env_keys: &[&str] = match self.provider {
+            AiProvider::AnthropicCompatible => &["LOVELYSHELL_AI_API_KEY", "ANTHROPIC_API_KEY"],
+            AiProvider::OpenAiCompatible | AiProvider::Ollama => {
+                &["LOVELYSHELL_AI_API_KEY", "OPENAI_API_KEY"]
+            }
+        };
+        for env_key in env_keys {
             if let Ok(val) = std::env::var(env_key) {
                 let v = val.trim();
                 if !v.is_empty() {
@@ -709,14 +728,19 @@ impl AiConfig {
         None
     }
 
-    /// Resolve effective base URL (supplying Ollama default when blank under Ollama mode).
+    /// Resolve effective base URL, supplying each provider's canonical default when blank.
+    /// Preserves a trailing `#` marker used to opt out of endpoint auto-completion.
     pub fn effective_base_url(&self) -> String {
-        let trimmed = self.base_url.trim().trim_end_matches('/');
+        let trimmed = self.base_url.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            if trimmed.ends_with('#') {
+                return trimmed.to_string();
+            }
+            return trimmed.trim_end_matches('/').to_string();
         }
         match self.provider {
             AiProvider::OpenAiCompatible => default_ai_base_url(),
+            AiProvider::AnthropicCompatible => "https://api.anthropic.com".to_string(),
             AiProvider::Ollama => "http://127.0.0.1:11434".to_string(),
         }
     }

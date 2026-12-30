@@ -77,6 +77,19 @@ fn default_config_toml_roundtrip_and_partial_defaults() {
     assert_eq!(PromptStyle::Starship.label(), "简约");
     assert_eq!(PromptStyle::Minimal.label(), "极简");
     assert_eq!(PromptStyle::Off.label(), "原生");
+    assert_eq!(AiProvider::ALL.len(), 3);
+    assert_eq!(AiProvider::OpenAiCompatible.label(), "OpenAI 兼容");
+    assert_eq!(AiProvider::AnthropicCompatible.label(), "Anthropic 兼容");
+    assert_eq!(AiProvider::Ollama.label(), "Ollama");
+    assert!(cfg.ai.auto_temperature);
+    assert_eq!(
+        AiConfig {
+            provider: AiProvider::AnthropicCompatible,
+            ..AiConfig::default()
+        }
+        .effective_base_url(),
+        "https://api.anthropic.com"
+    );
 
     // Every built-in log highlight pattern must compile cleanly.
     assert!(cfg.log_highlights.len() >= 7);
@@ -128,8 +141,25 @@ model = "qwen2.5-coder:7b"
     assert!(!parsed.appearance.wallpaper.is_active());
     assert_eq!(parsed.ai.provider, AiProvider::Ollama);
     assert_eq!(parsed.ai.model, "qwen2.5-coder:7b");
+    assert!(parsed.ai.auto_temperature);
     assert_eq!(parsed.ai.effective_base_url(), "http://127.0.0.1:11434");
     assert_eq!(cfg.ai.effective_base_url(), "https://api.openai.com/v1");
+
+    // Anthropic provider + explicit auto_temperature = false + verbatim `#` base_url roundtrip.
+    let anthropic_toml = r#"
+[ai]
+provider = "anthropic_compatible"
+base_url = "https://api.kimi.com/coding/v1/messages#"
+auto_temperature = false
+temperature = 0.7
+"#;
+    let parsed_anth: AppConfig = toml::from_str(anthropic_toml).expect("parse anthropic config");
+    assert_eq!(parsed_anth.ai.provider, AiProvider::AnthropicCompatible);
+    assert!(!parsed_anth.ai.auto_temperature);
+    assert_eq!(
+        parsed_anth.ai.effective_base_url(),
+        "https://api.kimi.com/coding/v1/messages#"
+    );
     assert_eq!(parsed.terminal.scrollback_lines, 10_000);
     assert_eq!(parsed.terminal.prompt.style, PromptStyle::Starship);
     assert!(!parsed.terminal.prompt.show_git);

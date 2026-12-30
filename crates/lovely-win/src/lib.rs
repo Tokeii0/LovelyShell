@@ -11,6 +11,7 @@ pub mod dwm;
 pub mod error;
 pub mod notify;
 pub mod shell_open;
+pub mod sysmon;
 
 /// Crate identifier.
 pub const CRATE_NAME: &str = "lovely-win";
@@ -37,3 +38,4 @@ pub use shell_open::{
     format_explorer_select_arg, open_file_in_editor, open_url_or_path, resolve_editor,
     reveal_in_explorer,
 };
+pub use sysmon::{SystemMetrics, SystemMetricsSampler};

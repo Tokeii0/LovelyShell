@@ -1,10 +1,13 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use cpui::{Bitmap, ClipboardImage, FontSet, Key, KeyCode, Mods, Shortcut, Snapshot};
 use cpui_test::{Harness, Role, Setup};
-use lovely_ai::InlineAiMode;
-use lovely_config::{AppConfig, PromptStyle, WallpaperFit, WallpaperScope};
-use lovely_ui::app::LovelyApp;
+use lovely_ai::{ConnectionTestResult, InlineAiMode};
+use lovely_config::{AiProvider, AppConfig, PromptStyle, WallpaperFit, WallpaperScope};
+use lovely_ui::app::{LovelyApp, clean_shell_osc_title};
 use lovely_ui::settings_view::FontSlot;
 use lovely_ui::wallpaper::WallpaperImage;
 use lovely_ui::{SettingsTab, SidebarSection, UiTokens, build_font_set_for};
@@ -197,26 +200,26 @@ fn wallpaper_window_and_terminal_scopes_render_and_keep_chrome_clickable() {
     // Frosted sidebar over full-window wallpaper must blend with the wallpaper color!
     assert_ne!(solid_sidebar_px, pixel_at(h.snapshot(), 80, 500));
 
-    // Verify BOTH titlebar and sidebar `新建标签` buttons remain clickable over the root wallpaper stack.
+    // Verify titlebar `新建标签` (only 1 button now that sidebar hosts CPU/Memory monitor)
+    // and sidebar navigation buttons remain clickable over the root wallpaper stack.
     let before_tabs = h.app.tab_count();
     let new_tab_btns: Vec<_> = h
         .all(Role::Button)
         .into_iter()
         .filter(|el| el.name() == Some("新建标签"))
         .collect();
-    assert_eq!(new_tab_btns.len(), 2);
-    let titlebar_plus = new_tab_btns
-        .iter()
-        .min_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
-        .expect("titlebar new tab button");
-    h.click_at(titlebar_plus.center());
+    assert_eq!(new_tab_btns.len(), 1);
+    h.click_at(new_tab_btns[0].center());
     assert_eq!(h.app.tab_count(), before_tabs + 1);
-    let sidebar_plus = new_tab_btns
-        .iter()
-        .max_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
-        .expect("sidebar new tab button");
-    h.click_at(sidebar_plus.center());
-    assert_eq!(h.app.tab_count(), before_tabs + 2);
+
+    // Clicking a sidebar `关闭标签` button over the root wallpaper stack also works cleanly.
+    let close_tab_btn = h
+        .all(Role::Button)
+        .into_iter()
+        .find(|el| el.name() == Some("关闭标签"))
+        .expect("sidebar close tab button");
+    h.click_at(close_tab_btn.center());
+    assert_eq!(h.app.tab_count(), before_tabs);
 
     // 2. Full-window wallpaper in light mode (`薄雾晨霜`)
     h.app.set_theme("mist-frost");
@@ -311,6 +314,169 @@ fn mascot_icon_in_titlebar_and_settings_prompt_controls_work() {
         h.find(Role::Switch, "显示 Git 分支").is_none(),
         "sub-toggles should hide cleanly when PromptStyle::Off"
     );
+}
+
+fn read_mock_http_request(stream: &mut std::net::TcpStream) -> (String, String, String) {
+    let mut reader = BufReader::new(stream.try_clone().expect("clone tcp stream"));
+    let mut req_line = String::new();
+    reader.read_line(&mut req_line).expect("read req line");
+    let mut headers = String::new();
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read header line");
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+        headers.push_str(&line);
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).expect("read body");
+    }
+    (req_line, headers, String::from_utf8_lossy(&body).to_string())
+}
+
+#[test]
+fn sidebar_sysmon_clean_osc_titles_and_live_ai_autocomplete_test() {
+    // 1. Pure helper checks for raw `.exe` OSC window title normalization.
+    assert_eq!(
+        clean_shell_osc_title(
+            r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.5.0.0_x64__8wekyb3d8bbwe\pwsh.exe",
+            "PowerShell 7"
+        ),
+        "PowerShell 7"
+    );
+    assert_eq!(
+        clean_shell_osc_title(
+            r"Administrator: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "Windows PowerShell"
+        ),
+        "管理员 · Windows PowerShell"
+    );
+    assert_eq!(
+        clean_shell_osc_title(r"C:\Windows\system32\cmd.exe", "命令提示符"),
+        "命令提示符"
+    );
+    assert_eq!(
+        clean_shell_osc_title(r"C:\Windows\system32\cmd.exe - cargo test", "命令提示符"),
+        "cargo test"
+    );
+    assert_eq!(clean_shell_osc_title("nvim app.rs", "PowerShell 7"), "nvim app.rs");
+
+    // 2. Sidebar shows native CPU/Memory strip instead of duplicate `+ 新建标签`, and
+    //    live OSC 0 `.exe` path title on a tab normalizes cleanly to `PowerShell 7`.
+    let mut h = make_demo_harness("mist-dusk");
+    assert!(h.find(Role::Label, "CPU").is_some());
+    assert!(h.find(Role::Label, "内存").is_some());
+    assert!(h.find(Role::Label, "18%").is_some());
+    assert!(h.find(Role::Label, "46%").is_some());
+    let new_tab_btns: Vec<_> = h
+        .all(Role::Button)
+        .into_iter()
+        .filter(|el| el.name() == Some("新建标签"))
+        .collect();
+    assert_eq!(
+        new_tab_btns.len(),
+        1,
+        "only titlebar `+` should exist; duplicate bottom sidebar button must be removed"
+    );
+
+    // Spawn a fresh tab (no custom_title) and feed raw pwsh.exe OSC 0 title.
+    h.click_at(new_tab_btns[0].center());
+    h.app.feed_active_pane_bytes(
+        b"\x1b]0;C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.5\\pwsh.exe\x07",
+    );
+    h.frame();
+    assert_eq!(
+        h.app.active_tab_display_title().as_deref(),
+        Some("PowerShell 7")
+    );
+    h.app.feed_active_pane_bytes(b"\x1b]0;nvim app.rs\x07");
+    h.frame();
+    assert_eq!(
+        h.app.active_tab_display_title().as_deref(),
+        Some("nvim app.rs")
+    );
+
+    // 3. End-to-end Settings `AI 助手` mock TCP server flow:
+    //    `获取模型` -> pick from autocomplete dropdown -> `测试连接` -> green `连接正常 · ...ms`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai server");
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        // Request 1: GET /coding/v1/models
+        let (mut s1, _) = listener.accept().expect("accept models");
+        let (req1, headers1, _) = read_mock_http_request(&mut s1);
+        assert!(req1.starts_with("GET /coding/v1/models "));
+        assert!(headers1.to_ascii_lowercase().contains("authorization: bearer sk-kimi-live"));
+        let models_resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"data\":[{\"id\":\"k3.2-flash\"},{\"id\":\"k3.1-pro\"},{\"id\":\"kimi-for-coding\"}]}"
+        );
+        s1.write_all(models_resp.as_bytes()).ok();
+        drop(s1);
+
+        // Request 2: POST /coding/v1/chat/completions (connection test)
+        let (mut s2, _) = listener.accept().expect("accept test conn");
+        let (req2, headers2, body2) = read_mock_http_request(&mut s2);
+        assert!(req2.starts_with("POST /coding/v1/chat/completions "));
+        assert!(headers2.to_ascii_lowercase().contains("user-agent: lovelyshell/"));
+        assert!(body2.contains("\"model\":\"kimi-for-coding\""));
+        assert!(!body2.contains("\"temperature\""));
+        let ok_resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
+        );
+        s2.write_all(ok_resp.as_bytes()).ok();
+    });
+
+    h.app.set_ai_config(|ai| {
+        ai.provider = AiProvider::OpenAiCompatible;
+        ai.base_url = format!("http://{addr}/coding/v1");
+        ai.api_key = "sk-kimi-live".into();
+        ai.model = "k".into();
+        ai.auto_temperature = true;
+    });
+    h.app.open_settings(SettingsTab::Ai);
+    h.frame();
+
+    // Click `获取模型` and poll frames until background thread delivers models.
+    h.click(Role::Button, "获取模型");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.find(Role::Label, "kimi-for-coding").is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+        h.frame();
+    }
+    let picked = h.get(Role::Label, "kimi-for-coding");
+    h.click_at(picked.center());
+    assert_eq!(h.app.config().ai.model, "kimi-for-coding");
+
+    // Click `测试连接` and poll frames until green `连接正常 · ...ms` pill appears.
+    h.click(Role::Button, "测试连接");
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut saw_ok_pill = false;
+    while Instant::now() < deadline2 {
+        h.frame();
+        if h.all(Role::Label)
+            .iter()
+            .any(|el| el.name().is_some_and(|n| n.starts_with("连接正常 · ")))
+        {
+            saw_ok_pill = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_ok_pill, "expected green `连接正常 · ...ms` status pill");
+    server.join().expect("mock ai server thread");
 }
 
 #[test]
@@ -600,4 +766,40 @@ fn export_visual_screenshots_when_requested() {
     h_dark.app.open_settings(SettingsTab::Terminal);
     h_dark.frame();
     save_snapshot_png(h_dark.snapshot(), out.join("16_settings_prompt.png")).expect("save 16");
+    h_dark.key(Key::Escape);
+
+    // 17: Main dark `薄雾暮色` + top-left mascot + Powerline prompt + bottom `CPU`/`内存` monitor strip
+    h_dark.frame();
+    save_snapshot_png(h_dark.snapshot(), out.join("17_sidebar_sysmon.png")).expect("save 17");
+
+    // 18: Settings `AI 助手` configured with Kimi `/coding/v1`, live resolved URL preview,
+    //     expanded model autocomplete dropdown, `自动` temperature ON, and green `连接正常` pill
+    h_dark.app.set_ai_config(|ai| {
+        ai.provider = AiProvider::OpenAiCompatible;
+        ai.base_url = "https://api.kimi.com/coding/v1".into();
+        ai.api_key = "sk-kimi-demo-key".into();
+        ai.model = "k".into();
+        ai.auto_temperature = true;
+    });
+    h_dark.app.open_settings(SettingsTab::Ai);
+    h_dark.app.set_demo_ai_preview(
+        vec![
+            "k3.2-flash".into(),
+            "k3.1-pro".into(),
+            "kimi-for-coding".into(),
+        ],
+        true,
+        Some(ConnectionTestResult {
+            ok: true,
+            latency_ms: 128,
+            message: "连接正常 · 128ms".into(),
+            model_count: Some(3),
+        }),
+    );
+    h_dark.frame();
+    save_snapshot_png(
+        h_dark.snapshot(),
+        out.join("18_settings_ai_autocomplete.png"),
+    )
+    .expect("save 18");
 }

@@ -150,6 +150,15 @@ pub enum AiStreamEvent {
     Error(String),
 }
 
+/// Result returned by [`crate::AiClient::test_connection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+    pub model_count: Option<usize>,
+}
+
 /// Extracted runnable code/command block parsed from AI Markdown output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedBlock {

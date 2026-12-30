@@ -2,9 +2,10 @@
 //! and a right-edge 4px drag-resize handle (`180..=360` px).
 
 use chrono::Utc;
-use cpui::{CursorIcon, IconName, Key, Rect, Sizing, Ui};
+use cpui::{Align, Color, CursorIcon, IconName, Key, Rect, Sizing, Ui};
 use lovely_ai::{ChatRole, MarkdownSegment, split_markdown_segments};
 use lovely_config::{ShellKind, SnippetEntry, SshHostEntry};
+use lovely_win::SystemMetrics;
 use uuid::Uuid;
 
 use crate::model::{
@@ -31,12 +32,24 @@ pub const fn shell_kind_icon(kind: ShellKind) -> IconName {
     }
 }
 
-/// Render the collapsible left sidebar (including its right-edge 4px resize splitter).
+/// Render the collapsible left sidebar without system resource metrics.
 pub fn render_sidebar(
     ui: &mut Ui<'_>,
     view: &SidebarView<'_>,
     state: &mut SidebarUiState,
     tokens: &UiTokens,
+) -> Vec<SidebarAction> {
+    render_sidebar_with_metrics(ui, view, state, tokens, None)
+}
+
+/// Render the collapsible left sidebar (including its right-edge 4px resize splitter and
+/// optional bottom CPU/Memory resource monitor strip in the `工作区` section).
+pub fn render_sidebar_with_metrics(
+    ui: &mut Ui<'_>,
+    view: &SidebarView<'_>,
+    state: &mut SidebarUiState,
+    tokens: &UiTokens,
+    system_metrics: Option<SystemMetrics>,
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
     let clamped_w = view.width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
@@ -55,7 +68,14 @@ pub fn render_sidebar(
 
                 match state.section {
                     SidebarSection::Workspaces => {
-                        render_workspaces_section(ui, view, state, tokens, &mut actions);
+                        render_workspaces_section(
+                            ui,
+                            view,
+                            state,
+                            tokens,
+                            system_metrics,
+                            &mut actions,
+                        );
                     }
                     SidebarSection::Snippets => {
                         render_snippets_section(ui, view, state, tokens, &mut actions);
@@ -185,6 +205,7 @@ fn render_workspaces_section(
     view: &SidebarView<'_>,
     state: &mut SidebarUiState,
     tokens: &UiTokens,
+    system_metrics: Option<SystemMetrics>,
     actions: &mut Vec<SidebarAction>,
 ) {
     // Workspace header & switcher chips
@@ -342,20 +363,103 @@ fn render_workspaces_section(
             }
         });
 
-    // Bottom new-tab footer
+    // Minimalist bottom native CPU / Memory resource monitor strip
+    if let Some(metrics) = system_metrics {
+        render_system_metrics_strip(ui, metrics, tokens);
+    }
+}
+
+fn metric_bar_color(percent: f32, tokens: &UiTokens) -> Color {
+    if percent >= 90.0 {
+        tokens.error
+    } else if percent >= 75.0 {
+        tokens.warning
+    } else {
+        tokens.accent
+    }
+}
+
+fn render_system_metrics_strip(ui: &mut Ui<'_>, metrics: SystemMetrics, tokens: &UiTokens) {
     hairline_divider(ui, tokens);
-    ui.row().w_fill().p(8).children(|ui| {
-        if ui
-            .button("新建标签")
-            .icon(IconName::Plus)
-            .outline()
-            .small()
+    ui.column().w_fill().px(8).py(7).children(|ui| {
+        ui.column()
             .w_fill()
-            .clicked()
-        {
-            actions.push(SidebarAction::NewTab(None));
-        }
+            .px(8)
+            .py(6)
+            .gap(5)
+            .rounded(tokens.radius_md)
+            .bg(tokens.panel_bg)
+            .border(1, tokens.border)
+            .children(|ui| {
+                render_metric_bar_row(
+                    ui,
+                    "CPU",
+                    metrics.cpu_percent,
+                    &metrics.cpu_label(),
+                    None,
+                    tokens,
+                );
+                let mem_tip = metrics.mem_detail_tooltip();
+                render_metric_bar_row(
+                    ui,
+                    "内存",
+                    metrics.mem_percent,
+                    &metrics.mem_label(),
+                    Some(&mem_tip),
+                    tokens,
+                );
+            });
     });
+}
+
+fn render_metric_bar_row(
+    ui: &mut Ui<'_>,
+    label: &str,
+    percent: f32,
+    value_label: &str,
+    tooltip: Option<&str>,
+    tokens: &UiTokens,
+) {
+    let frac = if percent.is_finite() {
+        (percent / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let track_color = tokens.border;
+    let fill_color = metric_bar_color(if percent.is_finite() { percent } else { 0.0 }, tokens);
+
+    let (_, row_resp) = ui
+        .row()
+        .w_fill()
+        .gap(6)
+        .items_center()
+        .children_with_response(|ui| {
+            ui.text(label)
+                .text_size(11)
+                .text_color(tokens.fg_muted)
+                .w(28);
+            ui.canvas(Sizing::FILL, 4)
+                .pointer_events_none()
+                .paint(move |p| {
+                    let (w, h) = p.size();
+                    let r = h * 0.5;
+                    p.rounded(Rect::new(0.0, 0.0, w, h), r, track_color);
+                    let fill_w = (w * frac).clamp(0.0, w);
+                    if fill_w > 0.5 {
+                        p.rounded(Rect::new(0.0, 0.0, fill_w.max(h), h), r, fill_color);
+                    }
+                });
+            ui.text(value_label)
+                .mono()
+                .text_size(11)
+                .text_color(tokens.fg_secondary)
+                .text_align(Align::End)
+                .w(34);
+        });
+
+    if let Some(tip) = tooltip {
+        ui.tooltip(&row_resp, tip);
+    }
 }
 
 fn sidebar_group_label(ui: &mut Ui<'_>, text: &str, tokens: &UiTokens) {

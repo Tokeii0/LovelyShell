@@ -7,22 +7,22 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpui::{
     App, AppControl, Color, Frame, Key, KeyCode as CpuiKeyCode, MotionEffect, Rect, Shortcut,
     Sizing, Ui, Waker, Window,
 };
 use lovely_ai::{
-    AiClient, AiRequestHandle, AiStreamEvent, ChatMessage, FailedCommandContext, InlineAiMode,
-    TerminalContext,
+    AiClient, AiRequestHandle, AiStreamEvent, ChatMessage, ConnectionTestResult,
+    FailedCommandContext, InlineAiMode, TerminalContext,
 };
 use lovely_config::{
-    AppConfig, BackdropMode, ConfigEvent, ConfigManager, HistoryEntry, HistoryStore, KeyAction,
-    KeyChord, KeyCode as ConfigKeyCode, KeybindingMap, Modifiers as ConfigModifiers, SessionState,
-    SessionStore, ShellKind, ShellProfile, SnippetEntry, SnippetStore, SplitNodeState,
-    SshHostEntry, SshStore, TabState, ThemePalette, WallpaperConfig, WallpaperScope,
-    WorkspaceState, builtin_themes,
+    AiConfig, AppConfig, BackdropMode, ConfigEvent, ConfigManager, HistoryEntry, HistoryStore,
+    KeyAction, KeyChord, KeyCode as ConfigKeyCode, KeybindingMap, Modifiers as ConfigModifiers,
+    SessionState, SessionStore, ShellKind, ShellProfile, SnippetEntry, SnippetStore,
+    SplitNodeState, SshHostEntry, SshStore, TabState, ThemePalette, WallpaperConfig,
+    WallpaperScope, WorkspaceState, builtin_themes,
 };
 use lovely_term::{
     DetectedLink, FocusDirection, GitStatusInfo, GitStatusMonitor, LinkTarget, PaneId,
@@ -31,8 +31,9 @@ use lovely_term::{
 };
 use lovely_win::{
     DEFAULT_APP_ID, GlobalHotkeyManager, HotkeyEvent, NotificationManager, SingleInstanceGuard,
-    TrayEvent, TrayManager, apply_window_appearance, extract_hwnd, open_file_in_editor,
-    open_url_or_path, reveal_in_explorer, toggle_window_visibility,
+    SystemMetrics, SystemMetricsSampler, TrayEvent, TrayManager, apply_window_appearance,
+    extract_hwnd, open_file_in_editor, open_url_or_path, reveal_in_explorer,
+    toggle_window_visibility,
 };
 use uuid::Uuid;
 
@@ -50,10 +51,10 @@ use crate::model::{
     WorkspaceSummary,
 };
 use crate::settings_view::{
-    FontSlot, SettingsAction, SettingsState, SettingsTab, SettingsViewContext,
+    FontSlot, SettingsAction, SettingsAiCommand, SettingsState, SettingsTab, SettingsViewContext,
     render_settings_modal_with_context,
 };
-use crate::sidebar::render_sidebar;
+use crate::sidebar::render_sidebar_with_metrics;
 use crate::split_view::{SplitDragState, render_split_tree_with_wallpaper};
 use crate::statusbar::render_statusbar;
 use crate::terminal_view::{
@@ -216,6 +217,15 @@ pub struct LovelyApp {
     wallpaper_window_job: Option<WallpaperPaintJob>,
     wallpaper_viewport_job: Option<WallpaperPaintJob>,
     last_viewport_rect: Rect,
+
+    // Sidebar native CPU/Memory resource monitor
+    sysmon_sampler: SystemMetricsSampler,
+    cached_sysmon: SystemMetrics,
+    last_sysmon_sample: Option<Instant>,
+
+    // Async AI settings actions (model list fetching & endpoint connection test)
+    pending_ai_models_rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    pending_ai_test_rx: Option<mpsc::Receiver<ConnectionTestResult>>,
 }
 
 impl LovelyApp {
@@ -286,6 +296,9 @@ impl LovelyApp {
         let mut wallpaper_cache = WallpaperCache::new();
         wallpaper_cache.ensure_loaded(config.appearance.wallpaper.path.as_deref());
 
+        let mut sysmon_sampler = SystemMetricsSampler::new();
+        let cached_sysmon = sysmon_sampler.sample();
+
         let mut app = Self {
             is_headless: false,
             config_mgr: Some(config_mgr),
@@ -342,6 +355,11 @@ impl LovelyApp {
             wallpaper_window_job: None,
             wallpaper_viewport_job: None,
             last_viewport_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            sysmon_sampler,
+            cached_sysmon,
+            last_sysmon_sample: Some(Instant::now()),
+            pending_ai_models_rx: None,
+            pending_ai_test_rx: None,
         };
 
         let _ = sync_prompt_env_file(&app.config.terminal.prompt, app.palette.is_dark);
@@ -446,6 +464,16 @@ impl LovelyApp {
             wallpaper_window_job: None,
             wallpaper_viewport_job: None,
             last_viewport_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            sysmon_sampler: SystemMetricsSampler::new(),
+            cached_sysmon: SystemMetrics {
+                cpu_percent: 18.4,
+                mem_percent: 46.2,
+                mem_used_gb: 14.8,
+                mem_total_gb: 32.0,
+            },
+            last_sysmon_sample: None,
+            pending_ai_models_rx: None,
+            pending_ai_test_rx: None,
         };
 
         app.populate_demo_workspaces();
@@ -510,6 +538,43 @@ impl LovelyApp {
     /// Most recently observed CPUI `FontSystem::revision()`.
     pub fn last_font_revision(&self) -> u64 {
         self.last_font_revision
+    }
+
+    /// Mutate AI settings directly in headless integration tests & screenshot harnesses.
+    pub fn set_ai_config(&mut self, f: impl FnOnce(&mut AiConfig)) {
+        let mut cfg = self.config.clone();
+        f(&mut cfg.ai);
+        self.apply_config_update(cfg, false);
+        self.settings_state.draft.ai = self.config.ai.clone();
+    }
+
+    /// Pre-populate AI Settings model autocomplete & connection test badge for deterministic visual demos.
+    pub fn set_demo_ai_preview(
+        &mut self,
+        models: Vec<String>,
+        open_dropdown: bool,
+        test_result: Option<ConnectionTestResult>,
+    ) {
+        self.settings_state.ai_models = models;
+        self.settings_state.ai_models_loading = false;
+        self.settings_state.ai_models_error = None;
+        self.settings_state.ai_model_dropdown_open = open_dropdown;
+        self.settings_state.ai_test_loading = false;
+        self.settings_state.ai_test_result = test_result;
+    }
+
+    /// Feed raw VT/OSC bytes into the active headless pane (used by integration tests).
+    pub fn feed_active_pane_bytes(&self, bytes: &[u8]) {
+        if let Some(pid) = self.active_pane_id()
+            && let Some(sess) = self.sessions.get(&pid)
+        {
+            sess.feed_bytes(bytes);
+        }
+    }
+
+    /// Return the resolved display title of the active tab (after OSC `.exe` path cleanup).
+    pub fn active_tab_display_title(&self) -> Option<String> {
+        self.active_tab().map(|t| self.resolve_tab_title(t))
     }
 
     pub fn set_sidebar_section(&mut self, section: SidebarSection) {
@@ -1325,6 +1390,13 @@ impl LovelyApp {
                                 .sessions
                                 .get(&pid)
                                 .and_then(|s| s.title())
+                                .filter(|raw| !raw.trim().is_empty())
+                                .map(|raw| {
+                                    let fallback = pane
+                                        .map(|p| p.profile_name.as_str())
+                                        .unwrap_or("终端");
+                                    clean_shell_osc_title(&raw, fallback)
+                                })
                                 .or_else(|| pane.and_then(|p| p.override_title.clone()));
                             lovely_term::LeafPersistInfo {
                                 profile_id: pane
@@ -1687,6 +1759,34 @@ impl LovelyApp {
         if finished {
             self.active_ai = None;
         }
+
+        if let Some(ref rx) = self.pending_ai_models_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.settings_state.set_ai_models_result(res);
+                    self.pending_ai_models_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.settings_state.ai_models_loading = false;
+                    self.pending_ai_models_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(ref rx) = self.pending_ai_test_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.settings_state.set_ai_test_result(res);
+                    self.pending_ai_test_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.settings_state.ai_test_loading = false;
+                    self.pending_ai_test_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1927,23 +2027,27 @@ impl LovelyApp {
             return custom.clone();
         }
         let pid = tab.active_pane_id;
+        let fallback_name = self
+            .panes
+            .get(&pid)
+            .map(|pane| {
+                pane.override_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&pane.profile_name)
+                    .to_string()
+            })
+            .unwrap_or_else(|| "终端".into());
         if let Some(title) = self
             .sessions
             .get(&pid)
             .and_then(|s| s.title())
             .filter(|t| !t.trim().is_empty())
         {
-            return title;
+            return clean_shell_osc_title(&title, &fallback_name);
         }
-        if let Some(pane) = self.panes.get(&pid) {
-            if let Some(ref ov) = pane.override_title
-                && !ov.trim().is_empty()
-            {
-                return ov.clone();
-            }
-            return pane.profile_name.clone();
-        }
-        "终端".into()
+        fallback_name
     }
 
     fn build_titlebar_view(&self, ui: &Ui<'_>) -> TitlebarView {
@@ -3323,6 +3427,29 @@ impl App for LovelyApp {
             }
         }
 
+        // Sample native CPU/Memory resource metrics every 2s only while the Workspaces sidebar is visible.
+        if !self.is_headless
+            && self.config.appearance.sidebar_visible
+            && self.sidebar_state.section == SidebarSection::Workspaces
+        {
+            const SYSMON_INTERVAL: Duration = Duration::from_secs(2);
+            let elapsed = self
+                .last_sysmon_sample
+                .map(|ts| ts.elapsed())
+                .unwrap_or(SYSMON_INTERVAL);
+            if elapsed >= SYSMON_INTERVAL {
+                self.cached_sysmon = self.sysmon_sampler.sample();
+                self.last_sysmon_sample = Some(Instant::now());
+                ui.request_repaint_after(SYSMON_INTERVAL);
+            } else {
+                ui.request_repaint_after(
+                    SYSMON_INTERVAL
+                        .saturating_sub(elapsed)
+                        .max(Duration::from_millis(50)),
+                );
+            }
+        }
+
         let shortcut_consumed = self.handle_global_shortcuts(ui);
         let overlay_blocks_terminal = self.palette_state.open
             || self.settings_state.open
@@ -3486,11 +3613,12 @@ impl App for LovelyApp {
                                 ai_model_name: &self.config.ai.model,
                                 ai_error: self.ai_error.as_deref(),
                             };
-                            sidebar_actions = render_sidebar(
+                            sidebar_actions = render_sidebar_with_metrics(
                                 ui,
                                 &sb_view,
                                 &mut self.sidebar_state,
                                 &frame_tokens,
+                                Some(self.cached_sysmon),
                             );
                         }
 
@@ -3707,6 +3835,17 @@ impl App for LovelyApp {
         if let Some(act) = settings_action {
             self.handle_settings_action(act);
         }
+        if let Some(ai_cmd) = self.settings_state.take_pending_ai_command() {
+            let wake = Some(self.make_wake_fn());
+            match ai_cmd {
+                SettingsAiCommand::FetchModels(ai_cfg) => {
+                    self.pending_ai_models_rx = Some(self.ai_client.fetch_models(&ai_cfg, wake));
+                }
+                SettingsAiCommand::TestConnection(ai_cfg) => {
+                    self.pending_ai_test_rx = Some(self.ai_client.test_connection(&ai_cfg, wake));
+                }
+            }
+        }
 
         // If any action updated theme, fonts, or wallpaper, sync immediately and schedule a
         // fresh frame so CPUI never displays a stale dark/light frame after a click!
@@ -3766,6 +3905,96 @@ impl App for LovelyApp {
 // ---------------------------------------------------------------------------
 // Utility & conversion helpers
 // ---------------------------------------------------------------------------
+
+/// Normalize raw Windows executable path OSC 0/2 shell titles (such as
+/// `C:\Program Files\WindowsApps\...\pwsh.exe` or `Administrator: C:\...\cmd.exe`) into clean
+/// profile labels while preserving meaningful custom titles like `nvim app.rs` or `cargo test`.
+pub fn clean_shell_osc_title(raw: &str, profile_name: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return profile_name.to_string();
+    }
+
+    let (is_admin, rest) = if let Some(after) = strip_prefix_ignore_ascii_case(trimmed, "administrator:")
+    {
+        (true, after.trim())
+    } else if let Some(after) = trimmed
+        .strip_prefix("管理员:")
+        .or_else(|| trimmed.strip_prefix("管理员："))
+    {
+        (true, after.trim())
+    } else {
+        (false, trimmed)
+    };
+
+    if rest.is_empty() {
+        return if is_admin {
+            format!("管理员 · {profile_name}")
+        } else {
+            profile_name.to_string()
+        };
+    }
+
+    // Handle `C:\Windows\System32\cmd.exe - <running command>` cleanly.
+    if let Some((exe_part, cmd_part)) = rest.split_once(" - ")
+        && is_raw_shell_exe_title(exe_part.trim())
+    {
+        let cmd = cmd_part.trim();
+        let clean = if cmd.is_empty() { profile_name } else { cmd };
+        return if is_admin {
+            format!("管理员 · {clean}")
+        } else {
+            clean.to_string()
+        };
+    }
+
+    if is_raw_shell_exe_title(rest) {
+        return if is_admin {
+            format!("管理员 · {profile_name}")
+        } else {
+            profile_name.to_string()
+        };
+    }
+
+    if is_admin {
+        format!("管理员 · {rest}")
+    } else {
+        rest.to_string()
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn is_raw_shell_exe_title(s: &str) -> bool {
+    let trimmed = s.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.ends_with(".exe") {
+        return false;
+    }
+    if lower.contains('\\') || lower.contains('/') || lower.contains(':') {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "pwsh.exe"
+            | "powershell.exe"
+            | "cmd.exe"
+            | "bash.exe"
+            | "wsl.exe"
+            | "nu.exe"
+            | "sh.exe"
+            | "zsh.exe"
+    )
+}
 
 fn font_key_for(config: &AppConfig) -> (String, String, String) {
     (

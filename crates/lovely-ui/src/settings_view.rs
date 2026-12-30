@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use cpui::{Bitmap, FileDialog, IconName, Key, Rect, Sizing, Ui};
+use lovely_ai::{ConnectionTestResult, resolve_chat_endpoint};
 use lovely_config::{
-    AiProvider, AppConfig, BackdropMode, ColorRgba, CursorStyle, KeyAction, KeyChord,
+    AiConfig, AiProvider, AppConfig, BackdropMode, ColorRgba, CursorStyle, KeyAction, KeyChord,
     KeybindingEntry, LogHighlightRule, PromptStyle, ThemePalette, WallpaperFit, WallpaperScope,
     builtin_themes,
 };
@@ -106,6 +107,13 @@ pub enum SettingsAction {
     Close,
 }
 
+/// Asynchronous AI maintenance command requested from the Settings modal.
+#[derive(Debug, Clone)]
+pub enum SettingsAiCommand {
+    FetchModels(AiConfig),
+    TestConnection(AiConfig),
+}
+
 /// Stateful backing data for the Settings modal.
 #[derive(Debug, Clone)]
 pub struct SettingsState {
@@ -128,6 +136,13 @@ pub struct SettingsState {
     pub font_search: String,
     pub mono_only: bool,
     just_opened_font_picker: bool,
+    pub ai_models: Vec<String>,
+    pub ai_models_loading: bool,
+    pub ai_models_error: Option<String>,
+    pub ai_model_dropdown_open: bool,
+    pub ai_test_loading: bool,
+    pub ai_test_result: Option<ConnectionTestResult>,
+    pending_ai_cmd: Option<SettingsAiCommand>,
 }
 
 impl SettingsState {
@@ -152,6 +167,13 @@ impl SettingsState {
             font_search: String::new(),
             mono_only: true,
             just_opened_font_picker: false,
+            ai_models: Vec::new(),
+            ai_models_loading: false,
+            ai_models_error: None,
+            ai_model_dropdown_open: false,
+            ai_test_loading: false,
+            ai_test_result: None,
+            pending_ai_cmd: None,
         };
         state.sync_selected_profile_buffers();
         state
@@ -174,6 +196,7 @@ impl SettingsState {
         self.keybinding_error = None;
         self.active_font_picker = None;
         self.font_search.clear();
+        self.ai_model_dropdown_open = false;
         self.sync_selected_profile_buffers();
     }
 
@@ -183,6 +206,34 @@ impl SettingsState {
         self.keybinding_error = None;
         self.active_font_picker = None;
         self.font_search.clear();
+        self.ai_model_dropdown_open = false;
+    }
+
+    /// Take the next pending asynchronous AI command (`FetchModels` or `TestConnection`).
+    pub fn take_pending_ai_command(&mut self) -> Option<SettingsAiCommand> {
+        self.pending_ai_cmd.take()
+    }
+
+    /// Deliver the asynchronous result of `AiClient::fetch_models` into the Settings UI.
+    pub fn set_ai_models_result(&mut self, result: Result<Vec<String>, String>) {
+        self.ai_models_loading = false;
+        match result {
+            Ok(models) => {
+                self.ai_models = models;
+                self.ai_models_error = None;
+                self.ai_model_dropdown_open = !self.ai_models.is_empty();
+            }
+            Err(err) => {
+                self.ai_models_error = Some(err);
+                self.ai_model_dropdown_open = false;
+            }
+        }
+    }
+
+    /// Deliver the asynchronous result of `AiClient::test_connection` into the Settings UI.
+    pub fn set_ai_test_result(&mut self, result: ConnectionTestResult) {
+        self.ai_test_loading = false;
+        self.ai_test_result = Some(result);
     }
 
     /// Lazily populate `system_fonts` from the OS font catalog if not yet loaded.
@@ -273,6 +324,29 @@ pub fn filter_system_fonts<'a>(
     matched.into_iter().map(|(_, e)| e).collect()
 }
 
+/// Filter fetched AI model IDs against `query` (exact match or empty query shows full list so users can switch easily).
+pub fn filter_ai_models<'a>(models: &'a [String], query: &str) -> Vec<&'a str> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() || models.iter().any(|m| m.eq_ignore_ascii_case(&q)) {
+        return models.iter().map(String::as_str).collect();
+    }
+    let mut matched: Vec<(u8, &'a str)> = models
+        .iter()
+        .filter_map(|m| {
+            let lower = m.to_ascii_lowercase();
+            if lower.starts_with(&q) {
+                Some((0, m.as_str()))
+            } else if lower.contains(&q) {
+                Some((1, m.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    matched.into_iter().map(|(_, m)| m).collect()
+}
+
 /// Render the 2-column Settings modal using default empty preview context.
 pub fn render_settings_modal(
     ui: &mut Ui<'_>,
@@ -296,6 +370,8 @@ pub fn render_settings_modal_with_context(
     if ui.take_key(Key::Escape) {
         if state.active_font_picker.is_some() {
             state.close_font_picker();
+        } else if state.ai_model_dropdown_open {
+            state.ai_model_dropdown_open = false;
         } else if state.editing_action.is_some() {
             state.editing_action = None;
             state.keybinding_error = None;
@@ -378,6 +454,7 @@ pub fn render_settings_modal_with_context(
                             if resp.clicked() && state.active_tab != tab {
                                 state.active_tab = tab;
                                 state.close_font_picker();
+                                state.ai_model_dropdown_open = false;
                                 state.editing_action = None;
                                 state.keybinding_error = None;
                             }
@@ -1597,6 +1674,12 @@ fn render_ai_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTokens) 
     if setting_row(ui, "服务商", tokens, |ui| {
         choice_chips(ui, &provider_opts, &mut state.draft.ai.provider, tokens)
     }) {
+        state.ai_test_result = None;
+        state.ai_test_loading = false;
+        state.ai_models_error = None;
+        state.ai_models_loading = false;
+        state.ai_models.clear();
+        state.ai_model_dropdown_open = false;
         changed = true;
     }
 
@@ -1604,22 +1687,46 @@ fn render_ai_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTokens) 
     if setting_row(ui, "接口地址", tokens, |ui| {
         ui.text_input(&mut state.draft.ai.base_url)
             .placeholder(&placeholder_url)
-            .w(260)
+            .w(280)
             .small()
             .mono()
+            .aria_label("接口地址")
             .changed()
     }) {
+        state.ai_test_result = None;
         changed = true;
     }
+
+    // Compact live resolved endpoint preview (no explanatory subtitle)
+    ui.row()
+        .w_fill()
+        .pb(4)
+        .justify_end()
+        .children(|ui| match resolve_chat_endpoint(&state.draft.ai) {
+            Ok(resolved) => {
+                ui.text(format!("→ {resolved}"))
+                    .mono()
+                    .text_size(11)
+                    .text_color(tokens.fg_muted)
+                    .truncate();
+            }
+            Err(err) => {
+                ui.text(err.ui_message())
+                    .text_size(11)
+                    .text_color(tokens.error)
+                    .truncate();
+            }
+        });
 
     if setting_row(ui, "API Key", tokens, |ui| {
         ui.row().gap(6).items_center().children(|ui| {
             let mut input = ui
                 .text_input(&mut state.draft.ai.api_key)
                 .placeholder("sk-...")
-                .w(226)
+                .w(246)
                 .small()
-                .mono();
+                .mono()
+                .aria_label("API Key");
             if !state.show_api_key {
                 input = input.password();
             }
@@ -1648,31 +1755,179 @@ fn render_ai_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTokens) 
             key_changed
         })
     }) {
+        state.ai_test_result = None;
         changed = true;
     }
 
+    let model_placeholder = match state.draft.ai.provider {
+        AiProvider::OpenAiCompatible => "gpt-4o-mini",
+        AiProvider::AnthropicCompatible => "claude-sonnet-4-20250514",
+        AiProvider::Ollama => "qwen2.5-coder",
+    };
+    let has_models = !state.ai_models.is_empty();
+    let mut fetch_clicked = false;
+    let mut toggle_dropdown = false;
+
     if setting_row(ui, "模型", tokens, |ui| {
-        ui.text_input(&mut state.draft.ai.model)
-            .placeholder("gpt-4o-mini")
-            .w(260)
-            .small()
-            .mono()
+        ui.row().gap(4).items_center().children(|ui| {
+            let input_w = if has_models { 164 } else { 194 };
+            let model_changed = ui
+                .text_input(&mut state.draft.ai.model)
+                .placeholder(model_placeholder)
+                .w(input_w)
+                .small()
+                .mono()
+                .aria_label("模型")
+                .changed();
+
+            if has_models {
+                let chev = if state.ai_model_dropdown_open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                };
+                if icon_button(ui, chev, "选择模型", state.ai_model_dropdown_open, tokens)
+                    .clicked()
+                {
+                    toggle_dropdown = true;
+                }
+            }
+
+            if ui
+                .button("获取模型")
+                .icon(IconName::Refresh)
+                .outline()
+                .small()
+                .loading(state.ai_models_loading)
+                .disabled(state.ai_models_loading)
+                .clicked()
+            {
+                fetch_clicked = true;
+            }
+
+            model_changed
+        })
+    }) {
+        if has_models {
+            state.ai_model_dropdown_open = true;
+        }
+        state.ai_test_result = None;
+        changed = true;
+    }
+
+    if toggle_dropdown {
+        state.ai_model_dropdown_open = !state.ai_model_dropdown_open;
+    }
+    if fetch_clicked {
+        state.ai_models_loading = true;
+        state.ai_models_error = None;
+        state.pending_ai_cmd = Some(SettingsAiCommand::FetchModels(state.draft.ai.clone()));
+    }
+
+    if let Some(ref err) = state.ai_models_error
+        && !err.trim().is_empty()
+    {
+        ui.row().w_fill().justify_end().children(|ui| {
+            ui.text(err)
+                .text_size(11)
+                .text_color(tokens.error)
+                .truncate();
+        });
+    }
+
+    if state.ai_model_dropdown_open && has_models {
+        let filtered = filter_ai_models(&state.ai_models, &state.draft.ai.model);
+        let mut picked_model: Option<String> = None;
+
+        ui.column()
+            .w_fill()
+            .mb(4)
+            .p(6)
+            .gap(2)
+            .rounded(tokens.radius_md)
+            .bg(tokens.panel_bg)
+            .border(1, tokens.border_focus.alpha(0.65))
+            .children(|ui| {
+                ui.scroll()
+                    .w_fill()
+                    .max_h(164)
+                    .scrollbar_gutter()
+                    .gap(2)
+                    .children(|ui| {
+                        if filtered.is_empty() {
+                            empty_state(ui, IconName::Search, "无匹配模型", None, tokens);
+                            return;
+                        }
+                        for model_id in filtered {
+                            let selected = state.draft.ai.model.eq_ignore_ascii_case(model_id);
+                            let row_bg = if selected {
+                                tokens.active_bg
+                            } else {
+                                tokens.panel_bg.alpha(0.0)
+                            };
+                            let (_, row_resp) = ui.key(model_id, |ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .h(26)
+                                    .px(8)
+                                    .gap(8)
+                                    .items_center()
+                                    .rounded(tokens.radius_sm)
+                                    .bg(row_bg)
+                                    .hover(|s| s.bg(tokens.hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.text(model_id)
+                                            .mono()
+                                            .text_size(12)
+                                            .text_color(tokens.fg_primary)
+                                            .when(selected, |t| t.font_medium())
+                                            .truncate();
+                                        ui.spacer();
+                                        if selected {
+                                            ui.icon(IconName::Check)
+                                                .size(12)
+                                                .text_color(tokens.accent);
+                                        }
+                                    })
+                            });
+                            if row_resp.clicked() {
+                                picked_model = Some(model_id.to_string());
+                            }
+                        }
+                    });
+            });
+
+        if let Some(model_id) = picked_model {
+            if state.draft.ai.model != model_id {
+                state.draft.ai.model = model_id;
+                state.ai_test_result = None;
+                changed = true;
+            }
+            state.ai_model_dropdown_open = false;
+        }
+    }
+
+    if setting_row(ui, "温度", tokens, |ui| {
+        ui.switch(&mut state.draft.ai.auto_temperature, "自动")
+            .aria_label("自动温度")
             .changed()
     }) {
         changed = true;
     }
 
-    let temp_txt = format!("{:.2}", state.draft.ai.temperature);
-    if slider_row(
-        ui,
-        "温度",
-        &mut state.draft.ai.temperature,
-        0.0..=1.5,
-        0.05,
-        &temp_txt,
-        tokens,
-    ) {
-        changed = true;
+    if !state.draft.ai.auto_temperature {
+        let temp_txt = format!("{:.2}", state.draft.ai.temperature);
+        if slider_row(
+            ui,
+            "采样温度",
+            &mut state.draft.ai.temperature,
+            0.0..=2.0,
+            0.05,
+            &temp_txt,
+            tokens,
+        ) {
+            changed = true;
+        }
     }
 
     if toggle_row(
@@ -1683,6 +1938,55 @@ fn render_ai_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTokens) 
     ) {
         changed = true;
     }
+
+    hairline_divider(ui, tokens);
+
+    ui.row()
+        .w_fill()
+        .pt(4)
+        .gap(10)
+        .items_center()
+        .justify_between()
+        .children(|ui| {
+            if ui
+                .button("测试连接")
+                .icon(IconName::Plug)
+                .outline()
+                .small()
+                .loading(state.ai_test_loading)
+                .disabled(state.ai_test_loading)
+                .clicked()
+            {
+                state.ai_test_loading = true;
+                state.ai_test_result = None;
+                state.pending_ai_cmd =
+                    Some(SettingsAiCommand::TestConnection(state.draft.ai.clone()));
+            }
+
+            if let Some(ref res) = state.ai_test_result {
+                let (fg, bg, icon) = if res.ok {
+                    (tokens.success, tokens.success.alpha(0.14), IconName::Check)
+                } else {
+                    (tokens.error, tokens.error.alpha(0.14), IconName::Error)
+                };
+                ui.row()
+                    .max_w(340)
+                    .px(8)
+                    .py(4)
+                    .gap(5)
+                    .items_center()
+                    .rounded(tokens.radius_sm)
+                    .bg(bg)
+                    .border(1, fg.alpha(0.35))
+                    .children(|ui| {
+                        ui.icon(icon).size(12).text_color(fg);
+                        ui.text(&res.message)
+                            .text_size(11.5)
+                            .text_color(fg)
+                            .truncate();
+                    });
+            }
+        });
 
     changed
 }

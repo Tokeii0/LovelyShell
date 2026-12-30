@@ -296,7 +296,10 @@ fn http_error_and_missing_api_key_messages() {
     let client = AiClient::new();
     let h = client.stream_chat(&cfg, &[ChatMessage::user("hello")], None, None);
     let evt = h.rx.recv_timeout(Duration::from_secs(5)).expect("401 event");
-    assert_eq!(evt, AiStreamEvent::Error("接口错误 (401)".into()));
+    assert_eq!(
+        evt,
+        AiStreamEvent::Error("接口错误 (401): invalid_api_key".into())
+    );
     server.join().expect("401 server");
 
     // 2) HTTP 200 non-SSE JSON error payload must emit AiStreamEvent::Error (not silent empty Done)
@@ -327,7 +330,10 @@ fn http_error_and_missing_api_key_messages() {
         .rx
         .recv_timeout(Duration::from_secs(5))
         .expect("200 error event");
-    assert_eq!(evt_err200, AiStreamEvent::Error("响应解析失败".into()));
+    assert_eq!(
+        evt_err200,
+        AiStreamEvent::Error("接口错误: quota_exceeded".into())
+    );
     server_err200.join().expect("200-err server");
 
     // 3) Missing API key under OpenAiCompatible (only runs assertion when env vars are unset)
@@ -426,4 +432,507 @@ fn prompt_builders_and_context_opt_in() {
     assert_eq!(diag.len(), 2);
     assert!(diag[1].content.contains("退出码: 101"));
     assert!(diag[1].content.chars().count() < 4500);
+}
+
+#[test]
+fn smart_url_auto_completion_for_all_providers_and_verbatim_hash() {
+    let mk = |provider: AiProvider, base_url: &str| AiConfig {
+        provider,
+        base_url: base_url.to_string(),
+        ..AiConfig::default()
+    };
+
+    // OpenAI-compatible: bare hosts, versioned paths, full URLs, and verbatim `#`.
+    assert_eq!(
+        resolve_chat_endpoint(&mk(AiProvider::OpenAiCompatible, "https://api.openai.com")).unwrap(),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_models_endpoint(&mk(AiProvider::OpenAiCompatible, "https://api.openai.com")).unwrap(),
+        "https://api.openai.com/v1/models"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(AiProvider::OpenAiCompatible, "https://api.deepseek.com")).unwrap(),
+        "https://api.deepseek.com/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(AiProvider::OpenAiCompatible, "https://api.moonshot.cn")).unwrap(),
+        "https://api.moonshot.cn/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(AiProvider::OpenAiCompatible, "https://api.kimi.com/coding/v1"))
+            .unwrap(),
+        "https://api.kimi.com/coding/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_models_endpoint(&mk(AiProvider::OpenAiCompatible, "https://api.kimi.com/coding/v1"))
+            .unwrap(),
+        "https://api.kimi.com/coding/v1/models"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(
+            AiProvider::OpenAiCompatible,
+            "https://open.bigmodel.cn/api/paas/v4"
+        ))
+        .unwrap(),
+        "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(
+            AiProvider::OpenAiCompatible,
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        ))
+        .unwrap(),
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_models_endpoint(&mk(
+            AiProvider::OpenAiCompatible,
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        ))
+        .unwrap(),
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/models"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(
+            AiProvider::OpenAiCompatible,
+            "https://custom.proxy/raw-endpoint#"
+        ))
+        .unwrap(),
+        "https://custom.proxy/raw-endpoint"
+    );
+
+    // Anthropic-compatible: blank default, bare host, subpath, `/v1`, full `/messages`, `#` verbatim.
+    assert_eq!(
+        resolve_chat_endpoint(&mk(AiProvider::AnthropicCompatible, "")).unwrap(),
+        "https://api.anthropic.com/v1/messages"
+    );
+    assert_eq!(
+        resolve_models_endpoint(&mk(AiProvider::AnthropicCompatible, "")).unwrap(),
+        "https://api.anthropic.com/v1/models"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(AiProvider::AnthropicCompatible, "https://api.kimi.com/coding"))
+            .unwrap(),
+        "https://api.kimi.com/coding/v1/messages"
+    );
+    assert_eq!(
+        resolve_models_endpoint(&mk(AiProvider::AnthropicCompatible, "https://api.kimi.com/coding"))
+            .unwrap(),
+        "https://api.kimi.com/coding/v1/models"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(
+            AiProvider::AnthropicCompatible,
+            "https://api.anthropic.com/v1/messages"
+        ))
+        .unwrap(),
+        "https://api.anthropic.com/v1/messages"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(
+            AiProvider::AnthropicCompatible,
+            "https://api.anthropic.com/custom#"
+        ))
+        .unwrap(),
+        "https://api.anthropic.com/custom"
+    );
+
+    // Ollama: native `/api/chat` + `/api/tags`, and `/v1` OpenAI compat.
+    assert_eq!(
+        resolve_chat_endpoint(&mk(AiProvider::Ollama, "")).unwrap(),
+        "http://127.0.0.1:11434/api/chat"
+    );
+    assert_eq!(
+        resolve_models_endpoint(&mk(AiProvider::Ollama, "")).unwrap(),
+        "http://127.0.0.1:11434/api/tags"
+    );
+    assert_eq!(
+        resolve_chat_endpoint(&mk(AiProvider::Ollama, "http://127.0.0.1:11434/v1")).unwrap(),
+        "http://127.0.0.1:11434/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_models_endpoint(&mk(AiProvider::Ollama, "http://127.0.0.1:11434/v1")).unwrap(),
+        "http://127.0.0.1:11434/v1/models"
+    );
+}
+
+#[test]
+fn auto_temperature_omission_and_http_400_temperature_retry() {
+    // 1) Default `auto_temperature = true` omits `"temperature"` and sends honest LovelyShell UA.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind auto-temp mock");
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (req_line, headers, body) = read_http_request(&mut stream);
+        assert!(req_line.starts_with("POST /coding/v1/chat/completions "));
+        assert!(headers.to_ascii_lowercase().contains("user-agent: lovelyshell/"));
+        assert!(
+            !body.contains("\"temperature\""),
+            "auto_temperature=true must omit temperature from payload: {body}"
+        );
+        let resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.write_all(resp.as_bytes()).ok();
+    });
+
+    let cfg_auto = AiConfig {
+        provider: AiProvider::OpenAiCompatible,
+        base_url: format!("http://{addr}/coding/v1"),
+        api_key: "sk-kimi".into(),
+        model: "k3.2-flash".into(),
+        auto_temperature: true,
+        ..AiConfig::default()
+    };
+    let client = AiClient::new();
+    let h = client.stream_chat(&cfg_auto, &[ChatMessage::user("hi")], None, None);
+    let mut out = String::new();
+    while let Ok(evt) = h.rx.recv_timeout(Duration::from_secs(5)) {
+        match evt {
+            AiStreamEvent::Delta(d) => out.push_str(&d),
+            AiStreamEvent::Done => break,
+            AiStreamEvent::Error(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    server.join().unwrap();
+    assert_eq!(out, "ok");
+
+    // 2) When `auto_temperature = false` and server rejects temperature with HTTP 400,
+    // client automatically retries ONCE without `temperature` and succeeds!
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind 400-retry mock");
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = std::thread::spawn(move || {
+        // Attempt 1: contains temperature -> return 400 invalid temperature
+        let (mut s1, _) = listener2.accept().expect("accept 1");
+        let (_, _, body1) = read_http_request(&mut s1);
+        assert!(body1.contains("\"temperature\""));
+        let err_resp = concat!(
+            "HTTP/1.1 400 Bad Request\r\n",
+            "Content-Type: application/json\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"error\":{\"message\":\"invalid temperature: only 1 is allowed for this model\"}}"
+        );
+        s1.write_all(err_resp.as_bytes()).ok();
+        drop(s1);
+
+        // Attempt 2: retried without temperature -> 200 OK
+        let (mut s2, _) = listener2.accept().expect("accept 2");
+        let (_, _, body2) = read_http_request(&mut s2);
+        assert!(
+            !body2.contains("\"temperature\""),
+            "retry payload must omit temperature: {body2}"
+        );
+        let ok_resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        s2.write_all(ok_resp.as_bytes()).ok();
+    });
+
+    let cfg_manual = AiConfig {
+        provider: AiProvider::OpenAiCompatible,
+        base_url: format!("http://{addr2}/v1"),
+        api_key: "sk-kimi".into(),
+        model: "k3.2-flash".into(),
+        auto_temperature: false,
+        temperature: 0.2,
+        ..AiConfig::default()
+    };
+    let h2 = client.stream_chat(&cfg_manual, &[ChatMessage::user("hi")], None, None);
+    let mut out2 = String::new();
+    while let Ok(evt) = h2.rx.recv_timeout(Duration::from_secs(5)) {
+        match evt {
+            AiStreamEvent::Delta(d) => out2.push_str(&d),
+            AiStreamEvent::Done => break,
+            AiStreamEvent::Error(e) => panic!("expected retry recovery, got error: {e}"),
+        }
+    }
+    server2.join().unwrap();
+    assert_eq!(out2, "recovered");
+
+    // 3) Concise server error message surfacing on non-retryable 400.
+    let err = AiError::HttpStatus {
+        status: 400,
+        detail: r#"{"error":{"message":"invalid temperature: only 1 is allowed"}}"#.into(),
+    };
+    assert_eq!(
+        err.ui_message(),
+        "接口错误 (400): invalid temperature: only 1 is allowed"
+    );
+}
+
+#[test]
+fn openai_reasoning_content_resilience_and_fallback() {
+    // 1) Normal thinking model: reasoning_content chunks followed by real content -> only content emitted.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind reasoning mock");
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = read_http_request(&mut stream);
+        let resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking step 1\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":null,\"reasoning_content\":\" step 2\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"git status\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.write_all(resp.as_bytes()).ok();
+    });
+
+    let cfg = AiConfig {
+        provider: AiProvider::OpenAiCompatible,
+        base_url: format!("http://{addr}/v1"),
+        api_key: "sk-think".into(),
+        model: "k3.2-flash".into(),
+        ..AiConfig::default()
+    };
+    let client = AiClient::new();
+    let h = client.stream_chat(&cfg, &[ChatMessage::user("git")], None, None);
+    let mut text = String::new();
+    while let Ok(evt) = h.rx.recv_timeout(Duration::from_secs(5)) {
+        match evt {
+            AiStreamEvent::Delta(d) => text.push_str(&d),
+            AiStreamEvent::Done => break,
+            AiStreamEvent::Error(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    server.join().unwrap();
+    assert_eq!(text, "git status");
+
+    // 2) Reasoning-only stream (zero content) -> emits buffered reasoning rather than empty response.
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind reasoning-only mock");
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = std::thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().expect("accept");
+        let _ = read_http_request(&mut stream);
+        let resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"only reasoning\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.write_all(resp.as_bytes()).ok();
+    });
+
+    let cfg2 = AiConfig {
+        base_url: format!("http://{addr2}/v1"),
+        ..cfg
+    };
+    let h2 = client.stream_chat(&cfg2, &[ChatMessage::user("git")], None, None);
+    let mut text2 = String::new();
+    while let Ok(evt) = h2.rx.recv_timeout(Duration::from_secs(5)) {
+        match evt {
+            AiStreamEvent::Delta(d) => text2.push_str(&d),
+            AiStreamEvent::Done => break,
+            AiStreamEvent::Error(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    server2.join().unwrap();
+    assert_eq!(text2, "only reasoning");
+}
+
+#[test]
+fn anthropic_messages_sse_streaming_headers_and_thinking() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind anthropic mock");
+    let addr = listener.local_addr().unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (req_line, headers, body) = read_http_request(&mut stream);
+        assert!(req_line.starts_with("POST /coding/v1/messages "));
+        let h_lower = headers.to_ascii_lowercase();
+        assert!(h_lower.contains("x-api-key: sk-ant-test"));
+        assert!(h_lower.contains("anthropic-version: 2023-06-01"));
+        assert!(h_lower.contains("user-agent: lovelyshell/"));
+
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid json body");
+        assert!(parsed.get("system").and_then(|v| v.as_str()).is_some());
+        assert!(parsed.get("temperature").is_none());
+        assert_eq!(parsed["stream"], true);
+        assert_eq!(parsed["max_tokens"], 4096);
+        assert_eq!(parsed["messages"][0]["role"], "user");
+
+        let resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me check...\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"cargo \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"check\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        stream.write_all(resp.as_bytes()).ok();
+    });
+
+    let cfg = AiConfig {
+        provider: AiProvider::AnthropicCompatible,
+        base_url: format!("http://{addr}/coding"),
+        api_key: "sk-ant-test".into(),
+        model: "claude-3-7-sonnet".into(),
+        ..AiConfig::default()
+    };
+
+    let client = AiClient::new();
+    let h = client.stream_chat(&cfg, &[ChatMessage::user("如何检查项目")], None, None);
+    let mut text = String::new();
+    let mut got_done = false;
+    while let Ok(evt) = h.rx.recv_timeout(Duration::from_secs(5)) {
+        match evt {
+            AiStreamEvent::Delta(d) => text.push_str(&d),
+            AiStreamEvent::Done => {
+                got_done = true;
+                break;
+            }
+            AiStreamEvent::Error(e) => panic!("anthropic error: {e}"),
+        }
+    }
+    server.join().unwrap();
+    assert!(got_done);
+    assert_eq!(text, "cargo check");
+}
+
+#[test]
+fn fetch_models_and_test_connection_for_openai_and_ollama() {
+    let client = AiClient::new();
+
+    // 1) OpenAI-compatible `fetch_models` (sorted & deduplicated)
+    let listener1 = TcpListener::bind("127.0.0.1:0").expect("bind openai models");
+    let addr1 = listener1.local_addr().unwrap();
+    let server1 = std::thread::spawn(move || {
+        let (mut stream, _) = listener1.accept().expect("accept");
+        let (req_line, headers, _) = read_http_request(&mut stream);
+        assert!(req_line.starts_with("GET /coding/v1/models "));
+        assert!(headers.to_ascii_lowercase().contains("authorization: bearer sk-models"));
+        let resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"data\":[{\"id\":\"k3.2-flash\"},{\"id\":\"gpt-4o-mini\"},{\"id\":\"k3.2-flash\"}]}"
+        );
+        stream.write_all(resp.as_bytes()).ok();
+    });
+
+    let cfg_openai = AiConfig {
+        provider: AiProvider::OpenAiCompatible,
+        base_url: format!("http://{addr1}/coding/v1"),
+        api_key: "sk-models".into(),
+        model: "k3.2-flash".into(),
+        ..AiConfig::default()
+    };
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let w_clone = Arc::clone(&wakeups);
+    let models = client
+        .fetch_models(
+            &cfg_openai,
+            Some(Arc::new(move || {
+                w_clone.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .recv_timeout(Duration::from_secs(5))
+        .expect("models result")
+        .expect("models ok");
+    server1.join().unwrap();
+    assert_eq!(models, vec!["gpt-4o-mini", "k3.2-flash"]);
+    assert!(wakeups.load(Ordering::SeqCst) >= 1);
+
+    // 2) Ollama `/api/tags` `fetch_models`
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind ollama tags");
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = std::thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().expect("accept");
+        let (req_line, _, _) = read_http_request(&mut stream);
+        assert!(req_line.starts_with("GET /api/tags "));
+        let resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"models\":[{\"name\":\"qwen2.5-coder:7b\"},{\"name\":\"llama3.2:latest\"}]}"
+        );
+        stream.write_all(resp.as_bytes()).ok();
+    });
+    let cfg_ollama = AiConfig {
+        provider: AiProvider::Ollama,
+        base_url: format!("http://{addr2}"),
+        ..AiConfig::default()
+    };
+    let ollama_models = client
+        .fetch_models(&cfg_ollama, None)
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ollama models result")
+        .expect("ollama models ok");
+    server2.join().unwrap();
+    assert_eq!(ollama_models, vec!["llama3.2:latest", "qwen2.5-coder:7b"]);
+
+    // 3) `test_connection` success + failure reporting exact server error
+    let listener3 = TcpListener::bind("127.0.0.1:0").expect("bind conn test");
+    let addr3 = listener3.local_addr().unwrap();
+    let server3 = std::thread::spawn(move || {
+        // First connection: 200 OK
+        let (mut s1, _) = listener3.accept().expect("accept ok");
+        let (req_line, _, body) = read_http_request(&mut s1);
+        assert!(req_line.starts_with("POST /v1/chat/completions "));
+        assert!(body.contains("\"stream\":false"));
+        let ok_resp = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}"
+        );
+        s1.write_all(ok_resp.as_bytes()).ok();
+        drop(s1);
+
+        // Second connection: 403 error
+        let (mut s2, _) = listener3.accept().expect("accept err");
+        let _ = read_http_request(&mut s2);
+        let err_resp = concat!(
+            "HTTP/1.1 403 Forbidden\r\n",
+            "Content-Type: application/json\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"error\":{\"message\":\"model not enabled for this key\"}}"
+        );
+        s2.write_all(err_resp.as_bytes()).ok();
+    });
+
+    let cfg_test = AiConfig {
+        provider: AiProvider::OpenAiCompatible,
+        base_url: format!("http://{addr3}"),
+        api_key: "sk-test".into(),
+        model: "k3.2-flash".into(),
+        ..AiConfig::default()
+    };
+    let res_ok = client
+        .test_connection(&cfg_test, None)
+        .recv_timeout(Duration::from_secs(5))
+        .expect("conn ok result");
+    assert!(res_ok.ok);
+    assert!(res_ok.message.starts_with("连接正常 · "));
+    assert!(res_ok.message.ends_with("ms"));
+
+    let res_err = client
+        .test_connection(&cfg_test, None)
+        .recv_timeout(Duration::from_secs(5))
+        .expect("conn err result");
+    assert!(!res_err.ok);
+    assert_eq!(
+        res_err.message,
+        "接口错误 (403): model not enabled for this key"
+    );
+    server3.join().unwrap();
 }

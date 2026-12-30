@@ -15,10 +15,13 @@ use lovely_ui::model::{
     SidebarView, StatusbarAction, StatusbarView, TabStatusDot, TitlebarAction, TitlebarView,
     ToastState, ToastTone, WorkspaceSummary,
 };
-use lovely_ui::sidebar::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, render_sidebar};
+use lovely_ui::sidebar::{
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, render_sidebar_with_metrics,
+};
 use lovely_ui::statusbar::render_statusbar;
 use lovely_ui::theme_bridge::UiTokens;
 use lovely_ui::titlebar::{TitlebarUiState, render_titlebar};
+use lovely_win::SystemMetrics;
 use uuid::Uuid;
 
 fn dark_tokens() -> UiTokens {
@@ -257,6 +260,7 @@ struct SidebarTestApp {
     ai_streaming: bool,
     ai_include_context: bool,
     state: SidebarUiState,
+    system_metrics: Option<SystemMetrics>,
     tokens: UiTokens,
     actions: Vec<SidebarAction>,
 }
@@ -284,7 +288,13 @@ impl App for SidebarTestApp {
             .fill()
             .bg(self.tokens.surface_bg)
             .children(|ui| {
-                let emitted = render_sidebar(ui, &view, &mut self.state, &self.tokens);
+                let emitted = render_sidebar_with_metrics(
+                    ui,
+                    &view,
+                    &mut self.state,
+                    &self.tokens,
+                    self.system_metrics,
+                );
                 for act in emitted {
                     if let SidebarAction::ResizeWidth(w) = act {
                         self.width = w;
@@ -390,6 +400,12 @@ fn cpui_test_sidebar_all_five_sections_and_resize() {
         ai_streaming: false,
         ai_include_context: true,
         state: SidebarUiState::default(),
+        system_metrics: Some(SystemMetrics {
+            cpu_percent: 24.0,
+            mem_percent: 52.0,
+            mem_used_gb: 16.6,
+            mem_total_gb: 32.0,
+        }),
         tokens: dark_tokens(),
         actions: Vec::new(),
     };
@@ -409,18 +425,29 @@ fn cpui_test_sidebar_all_five_sections_and_resize() {
             h.app.state.section = section;
             h.frame();
             assert!(!h.snapshot().pixels.is_empty());
+            if section == SidebarSection::Workspaces {
+                // Duplicate bottom 新建标签 button is removed; CPU / 内存 strip is rendered cleanly.
+                assert!(h.find(Role::Button, "新建标签").is_none());
+                assert!(h.find(Role::Label, "CPU").is_some());
+                assert!(h.find(Role::Label, "内存").is_some());
+                assert!(h.find(Role::Label, "24%").is_some());
+                assert!(h.find(Role::Label, "52%").is_some());
+            }
         }
     }
 
-    // Back to dark Workspaces: click 新建标签
+    // Back to dark Workspaces: verify high-threshold warning/error metrics also render cleanly.
     h.app.tokens = dark_tokens();
     h.app.state.section = SidebarSection::Workspaces;
+    h.app.system_metrics = Some(SystemMetrics {
+        cpu_percent: 93.0,
+        mem_percent: 81.0,
+        mem_used_gb: 25.9,
+        mem_total_gb: 32.0,
+    });
     h.frame();
-    h.click(Role::Button, "新建标签");
-    assert!(matches!(
-        h.app.actions.last(),
-        Some(SidebarAction::NewTab(None))
-    ));
+    assert!(h.find(Role::Label, "93%").is_some());
+    assert!(h.find(Role::Label, "81%").is_some());
 
     // Snippets section: run + inline create form
     h.app.state.section = SidebarSection::Snippets;

@@ -9,7 +9,7 @@
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-5B8DEF?style=flat-square)
 ![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-8B7CE8?style=flat-square)
 ![CPUI 0.4.3](https://img.shields.io/badge/UI-CPUI%200.4.3-4EA898?style=flat-square)
-![License MIT](https://img.shields.io/badge/License-MIT-6B7280?style=flat-square)
+![License AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-6B7280?style=flat-square)
 
 <br />
 
@@ -61,3 +61,7 @@ cargo build --release --bin lovelyshell
 - **配置文件**：默认保存于 `%APPDATA%\LovelyShell\config.toml`，与设置界面双向热重载，手动编辑保存即时生效。
 - **便携模式**：在 `lovelyshell.exe` 同级目录新建名为 `portable` 的空文件或文件夹，所有配置、历史与会话将自动存入同级 `portable-data\` 目录。
 - **AI 密钥**：除写在设置界面外，也支持读取 `LOVELYSHELL_AI_API_KEY`、`OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY` 环境变量。
+
+## 开源协议
+
+本项目基于 [GNU AGPL-3.0](LICENSE) 协议开源。

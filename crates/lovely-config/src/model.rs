@@ -69,6 +69,10 @@ fn default_scrollback_lines() -> usize {
     10_000
 }
 
+fn default_prompt_duration_threshold_ms() -> u64 {
+    500
+}
+
 fn default_word_separators() -> String {
     " \t\"'`()[]{}<>|;,=".to_string()
 }
@@ -311,6 +315,59 @@ impl Default for AppearanceConfig {
     }
 }
 
+/// Built-in native colorful prompt style (Starship / Powerlevel10k inspired).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptStyle {
+    #[default]
+    Powerline,
+    Starship,
+    Minimal,
+    Off,
+}
+
+impl PromptStyle {
+    pub const ALL: &'static [Self] = &[Self::Powerline, Self::Starship, Self::Minimal, Self::Off];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Powerline => "彩块",
+            Self::Starship => "简约",
+            Self::Minimal => "极简",
+            Self::Off => "原生",
+        }
+    }
+}
+
+/// Built-in prompt beautifier settings (zero external dependencies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptConfig {
+    pub style: PromptStyle,
+    #[serde(default = "default_true")]
+    pub show_git: bool,
+    #[serde(default = "default_true")]
+    pub show_duration: bool,
+    #[serde(default = "default_true")]
+    pub show_exit_code: bool,
+    pub nerd_icons: bool,
+    #[serde(default = "default_prompt_duration_threshold_ms")]
+    pub duration_threshold_ms: u64,
+}
+
+impl Default for PromptConfig {
+    fn default() -> Self {
+        Self {
+            style: PromptStyle::Powerline,
+            show_git: true,
+            show_duration: true,
+            show_exit_code: true,
+            nerd_icons: false,
+            duration_threshold_ms: default_prompt_duration_threshold_ms(),
+        }
+    }
+}
+
 /// Terminal behavior configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -332,6 +389,8 @@ pub struct TerminalConfig {
     pub confirm_close_running: bool,
     #[serde(default = "default_word_separators")]
     pub word_separators: String,
+    #[serde(default)]
+    pub prompt: PromptConfig,
 }
 
 impl Default for TerminalConfig {
@@ -347,6 +406,7 @@ impl Default for TerminalConfig {
             restore_session: true,
             confirm_close_running: false,
             word_separators: default_word_separators(),
+            prompt: PromptConfig::default(),
         }
     }
 }
@@ -993,6 +1053,8 @@ impl AppConfig {
         );
 
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(500, 200_000);
+        self.terminal.prompt.duration_threshold_ms =
+            self.terminal.prompt.duration_threshold_ms.clamp(100, 60_000);
 
         self.window.width = clamp_finite(self.window.width, default_window_width(), 640.0, 7680.0);
         self.window.height =

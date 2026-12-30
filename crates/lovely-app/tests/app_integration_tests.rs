@@ -3,7 +3,7 @@ use std::path::Path;
 use cpui::{Bitmap, ClipboardImage, FontSet, Key, KeyCode, Mods, Shortcut, Snapshot};
 use cpui_test::{Harness, Role, Setup};
 use lovely_ai::InlineAiMode;
-use lovely_config::{AppConfig, WallpaperFit, WallpaperScope};
+use lovely_config::{AppConfig, PromptStyle, WallpaperFit, WallpaperScope};
 use lovely_ui::app::LovelyApp;
 use lovely_ui::settings_view::FontSlot;
 use lovely_ui::wallpaper::WallpaperImage;
@@ -256,6 +256,60 @@ fn wallpaper_window_and_terminal_scopes_render_and_keep_chrome_clickable() {
     assert_ne!(
         pad_px_50, pad_px_90,
         "terminal-only wallpaper opacity change must re-paint viewport padding ring"
+    );
+}
+
+#[test]
+fn mascot_icon_in_titlebar_and_settings_prompt_controls_work() {
+    let mut h = make_demo_harness("mist-dusk");
+
+    // 1. Far top-left corner of titlebar renders the chibi mascot `Image("LovelyShell")`.
+    let mascot = h.get(Role::Image, "LovelyShell");
+    let rect = mascot.rect();
+    assert!(rect.x < 40.0, "mascot should sit at far top-left (x={})", rect.x);
+    assert!(rect.y < 34.0, "mascot should sit inside 34px titlebar (y={})", rect.y);
+    assert!(rect.w >= 20.0 && rect.h >= 20.0);
+
+    // Count distinct colors inside the rendered mascot rect to confirm non-empty pixel blit.
+    let snap = h.snapshot();
+    let mut colors = std::collections::HashSet::new();
+    let x0 = (rect.x.floor().max(0.0) as u32).min(snap.width.saturating_sub(1));
+    let y0 = (rect.y.floor().max(0.0) as u32).min(snap.height.saturating_sub(1));
+    let x1 = (rect.x + rect.w).ceil().min(snap.width as f32) as u32;
+    let y1 = (rect.y + rect.h).ceil().min(snap.height as f32) as u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            colors.insert(pixel_at(snap, x, y));
+        }
+    }
+    assert!(
+        colors.len() > 16,
+        "expected rich mascot colors in titlebar icon rect, got {}",
+        colors.len()
+    );
+
+    // 2. Settings `终端 -> 命令行提示符` switches PromptStyle & toggles live.
+    assert_eq!(h.app.config().terminal.prompt.style, PromptStyle::Powerline);
+    assert!(h.app.config().terminal.prompt.show_git);
+
+    h.app.open_settings(SettingsTab::Terminal);
+    h.frame();
+    assert!(h.find(Role::Label, "命令行提示符").is_some());
+
+    let starship_chip = h.get(Role::Label, "简约");
+    h.click_at(starship_chip.center());
+    assert_eq!(h.app.config().terminal.prompt.style, PromptStyle::Starship);
+
+    let git_toggle = h.get(Role::Switch, "显示 Git 分支");
+    h.click_at(git_toggle.center());
+    assert!(!h.app.config().terminal.prompt.show_git);
+
+    let off_chip = h.get(Role::Label, "原生");
+    h.click_at(off_chip.center());
+    assert_eq!(h.app.config().terminal.prompt.style, PromptStyle::Off);
+    assert!(
+        h.find(Role::Switch, "显示 Git 分支").is_none(),
+        "sub-toggles should hide cleanly when PromptStyle::Off"
     );
 }
 
@@ -523,4 +577,27 @@ fn export_visual_screenshots_when_requested() {
     h.frame();
     h.frame();
     save_snapshot_png(h.snapshot(), out.join("13_wallpaper_terminal_blur.png")).expect("save 13");
+
+    // 14: Top-left mascot icon + multi-segment vector Powerline prompt on dark theme (`薄雾暮色`)
+    let mut h_dark = make_demo_harness("mist-dusk");
+    h_dark.frame();
+    save_snapshot_png(
+        h_dark.snapshot(),
+        out.join("14_mascot_and_powerline_dark.png"),
+    )
+    .expect("save 14");
+
+    // 15: Top-left mascot icon + light-adapted vector Powerline prompt on light theme (`薄雾晨霜`)
+    let mut h_light = make_demo_harness("mist-frost");
+    h_light.frame();
+    save_snapshot_png(
+        h_light.snapshot(),
+        out.join("15_mascot_and_powerline_light.png"),
+    )
+    .expect("save 15");
+
+    // 16: Settings `终端` tab showing `命令行提示符` controls (zero subtitles/defensive copy)
+    h_dark.app.open_settings(SettingsTab::Terminal);
+    h_dark.frame();
+    save_snapshot_png(h_dark.snapshot(), out.join("16_settings_prompt.png")).expect("save 16");
 }

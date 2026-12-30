@@ -1,8 +1,8 @@
 use cpui::{App, Bitmap, ClipboardImage, FontKind, Key, Ui};
 use cpui_test::{Harness, Role, Setup};
 use lovely_config::{
-    AppConfig, ColorRgb, KeyAction, ShellKind, ShellProfile, WallpaperFit, WallpaperScope,
-    builtin_themes, resolve_theme,
+    AppConfig, ColorRgb, KeyAction, PromptStyle, ShellKind, ShellProfile, WallpaperFit,
+    WallpaperScope, builtin_themes, resolve_theme,
 };
 use lovely_ui::command_palette::*;
 use lovely_ui::settings_view::*;
@@ -665,4 +665,64 @@ fn cpui_test_settings_wallpaper_controls() {
         pixels.iter().any(|&p| p != first),
         "blitted quadrant wallpaper must produce non-uniform pixels"
     );
+}
+
+#[test]
+fn cpui_test_settings_terminal_prompt_controls() {
+    let cfg = AppConfig::default();
+    assert_eq!(cfg.terminal.prompt.style, PromptStyle::Powerline);
+    let tokens = UiTokens::from_config(&cfg);
+    let mut state = SettingsState::new(&cfg);
+    state.open_with(&cfg);
+    state.active_tab = SettingsTab::Terminal;
+
+    let app = SettingsHarnessApp {
+        state,
+        tokens,
+        actions: Vec::new(),
+    };
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1120, 760)
+            .theme(tokens.to_cpui_theme())
+            .motion(false),
+        app,
+    );
+    h.frame();
+
+    // Prompt section & sub-toggles are visible immediately under 终端 tab when style != Off.
+    assert!(h.find(Role::Label, "命令行提示符").is_some());
+    assert!(h.find(Role::Switch, "显示 Git 分支").is_some());
+    assert!(h.find(Role::Switch, "显示执行耗时").is_some());
+    assert!(h.find(Role::Switch, "显示退出码").is_some());
+    assert!(h.find(Role::Switch, "Nerd Font 图标").is_some());
+
+    // Switch style 彩块 -> 简约
+    let starship_chip = h.get(Role::Label, "简约");
+    h.click_at(starship_chip.center());
+    assert_eq!(h.app.state.draft.terminal.prompt.style, PromptStyle::Starship);
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved))
+            if saved.terminal.prompt.style == PromptStyle::Starship
+    ));
+
+    // Toggle Nerd Font 图标 switch on
+    h.click(Role::Switch, "Nerd Font 图标");
+    assert!(h.app.state.draft.terminal.prompt.nerd_icons);
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.terminal.prompt.nerd_icons
+    ));
+
+    // Switch style to 原生 (Off) -> sub-toggles hide cleanly
+    let off_chip = h.get(Role::Label, "原生");
+    h.click_at(off_chip.center());
+    assert_eq!(h.app.state.draft.terminal.prompt.style, PromptStyle::Off);
+    assert!(matches!(
+        h.app.actions.last(),
+        Some(SettingsAction::Save(saved)) if saved.terminal.prompt.style == PromptStyle::Off
+    ));
+    assert!(h.find(Role::Switch, "显示 Git 分支").is_none());
+    assert!(h.find(Role::Switch, "Nerd Font 图标").is_none());
 }

@@ -34,8 +34,11 @@ pub use osc::{
 pub use search::{SearchMatch, SearchState};
 pub use session::{SessionOptions, TermWakeupCallback, TermWakeupEvent, TerminalSession};
 pub use shell_integration::{
-    BASH_INIT_SCRIPT, LaunchSpec, PWSH_INIT_SCRIPT, ZSH_RC_SCRIPT, init_scripts_dir,
-    prepare_launch, prepare_launch_in_dir, standard_terminal_env,
+    BASH_INIT_SCRIPT, LaunchSpec, PWSH_INIT_SCRIPT, ZSH_RC_SCRIPT, build_cmd_prompt_env,
+    format_prompt_env_file, init_scripts_dir, prepare_launch, prepare_launch_in_dir,
+    prepare_launch_in_dir_with_prompt, prepare_launch_with_prompt, prompt_env_vars,
+    prompt_style_env_value, standard_terminal_env, sync_prompt_env_file,
+    sync_prompt_env_file_in_dir,
 };
 pub use snapshot::{
     CellStyleFlags, CursorKind, CursorSnapshot, GutterCommandMark, GutterCommandStatus,

@@ -121,7 +121,23 @@ fn cpui_test_titlebar_actions_dropdowns_and_themes() {
         app,
     );
     h.frame();
-    assert!(!h.snapshot().pixels.is_empty());
+    let assert_mascot_rendered = |snap: &cpui::Snapshot| {
+        assert!(!snap.pixels.is_empty());
+        let w = snap.width as usize;
+        let mut distinct = std::collections::HashSet::new();
+        for y in 6..28 {
+            for x in 8..32 {
+                distinct.insert(snap.pixels[y * w + x]);
+            }
+        }
+        assert!(
+            distinct.len() > 16,
+            "top-left 22x22 mascot icon region must contain rich non-uniform mascot pixels, found only {}",
+            distinct.len()
+        );
+    };
+    assert_mascot_rendered(h.snapshot());
+    assert!(h.find(Role::Image, "LovelyShell").is_some());
 
     // Toolbar icon buttons
     h.click(Role::Button, "侧边栏");
@@ -216,11 +232,11 @@ fn cpui_test_titlebar_actions_dropdowns_and_themes() {
     h.click_at((600.0, 320.0));
     assert!(!h.app.state.profile_menu_open);
 
-    // Switch to light theme (薄雾晨霜) and verify clean render
+    // Switch to light theme (薄雾晨霜) and verify clean render including mascot icon
     h.app.tokens = light_tokens();
     h.app.view.window_maximized = true;
     h.frame();
-    assert!(!h.snapshot().pixels.is_empty());
+    assert_mascot_rendered(h.snapshot());
 }
 
 // ---------------------------------------------------------------------------

@@ -74,6 +74,24 @@ pub fn render_titlebar(
                 .gap(4)
                 .items_center()
                 .children(|ui| {
+                    // --- Far top-left chibi mascot icon (22×22 crisp transparent RGBA) ---
+                    let app_icon = lovely_win::app_icon_bitmap();
+                    let (_, mascot_resp) = ui
+                        .row()
+                        .w(24)
+                        .h(24)
+                        .mr(2)
+                        .items_center()
+                        .justify_center()
+                        .children_with_response(|ui| {
+                            ui.image(&app_icon).size(22, 22).alt("LovelyShell");
+                        });
+                    if mascot_resp.secondary_clicked()
+                        && let Some((px, py)) = ui.pointer()
+                    {
+                        ui.show_window_menu(px, py);
+                    }
+
                     // --- Left cluster: sidebar toggle, workspace switcher, new tab + profile picker ---
                     let sidebar_icon = if view.sidebar_visible {
                         IconName::Sidebar
@@ -414,7 +432,7 @@ fn render_workspace_dropdown(
             align: Align::Start,
         }
     } else {
-        Place::At(42.0, tokens.titlebar_height + 4.0)
+        Place::At(70.0, tokens.titlebar_height + 4.0)
     };
 
     let mut close_after = false;

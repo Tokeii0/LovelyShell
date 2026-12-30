@@ -8,9 +8,10 @@
 - **Arc / Zed 垂直标签工作区**：可折叠左侧栏（工作区与垂直标签 / 命令片段 / 智能历史 / SSH 主机 / AI 对话）、极简无边框自定义顶栏（支持 Win11 Snap Layouts）与底部信息状态栏（CWD、Git 分支状态、Shell、上条命令耗时/退出码、行列尺寸）。
 - **递归分屏与会话管理**：任意层级水平/垂直分屏、拖拽调节比例、窗格缩放（`Ctrl+Shift+Z`）、广播输入（`Ctrl+Shift+B`）及退出自动保存/恢复会话。
 - **零侵入 OSC 133 / OSC 7 集成**：按配置独立开关，通过 `%TEMP%\lovelyshell-init\v1\` 临时脚本注入（不修改 `$PROFILE` / `.bashrc` / `.zshrc`），提供命令槽状态圆点、上/下命令跳转、复制输出、失败诊断与长命令后台通知；自动发现 PowerShell 7 / Windows PowerShell / CMD / WSL2 / Git Bash / NuShell。
+- **内置彩色命令行提示符**：开箱即用的 Starship / Powerlevel10k 风格提示符美化器，提供 `彩块` / `简约` / `极简` / `原生` 四种样式及 Git 分支、执行耗时、退出码与明暗主题自适应，支持跨 PowerShell 5.1/7、Git Bash、WSL2 Bash/Zsh 与 CMD 免重启热重载；终端画布原生矢量绘制 Powerline 分隔符与 Git 分支符号，无需额外安装 Nerd Font。
 - **实时正则搜索、日志高亮与智能链接**：支持正则/大小写搜索高亮、可自定义日志高亮规则（全屏 TUI 自动暂停）、`Ctrl+Click` 打开 URL / Windows 与 WSL 文件路径（支持 `file:line:col` 跳转编辑器）。
 - **原生 AI 助手**：支持 OpenAI 兼容接口与 Ollama 流式输出，包含 `Ctrl+K` 命令生成/解释、失败命令一键诊断与侧栏多轮对话。
-- **Win11 外观与桌面集成**：内置 `薄雾暮色`、`薄雾晨霜`、`Catppuccin`、`Tokyo Night`、`Nord`、`Rosé Pine` 7 套主题即时切换，支持 DWM 圆角/材质/不透明度、单实例、系统托盘与全局 Quake 唤出（``Ctrl+` ``）。
+- **Win11 外观与桌面集成**：内置 `薄雾暮色`、`薄雾晨霜`、`Catppuccin`、`Tokyo Night`、`Nord`、`Rosé Pine` 7 套主题即时切换，内嵌自定义萌系吉祥物应用图标（`.exe` 多尺寸图标、任务栏 / Alt+Tab、系统托盘与顶栏左上角），支持 DWM 圆角/材质/不透明度、单实例与全局 Quake 唤出（``Ctrl+` ``）。
 - **系统字体热重载与自定义壁纸**：枚举 Windows 已安装系统字体，支持 `终端字体` / `中文回退` / `界面字体` 三槽搜索筛选与运行期免重启热重载；支持加载自定义本地图片（`PNG` / `JPG` / `JPEG` / `WebP`）作为 `整窗` 或 `仅终端` 背景壁纸，并提供 `填充` / `适应` / `拉伸` / `平铺` 缩放模式及 `可见度`、`模糊度` 实时调节。
 
 ## 构建与运行

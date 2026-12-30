@@ -17,9 +17,9 @@ pub const CRATE_NAME: &str = "lovely-win";
 
 pub use desktop::{
     DEFAULT_APP_ID, GlobalHotkeyManager, HotkeyEvent, SingleInstanceActivation,
-    SingleInstanceGuard, SingleInstanceOutcome, TrayEvent, TrayManager, build_tray_menu,
-    generate_tray_icon_bitmap, generate_tray_icon_rgba, parse_quake_hotkey,
-    toggle_window_visibility,
+    SingleInstanceGuard, SingleInstanceOutcome, TrayEvent, TrayManager, app_icon_bitmap,
+    app_icon_small_bitmap, build_tray_menu, generate_tray_icon_bitmap, generate_tray_icon_rgba,
+    parse_quake_hotkey, toggle_window_visibility,
 };
 pub use discovery::{
     discover_shells, parse_ssh_config, parse_ssh_config_str, parse_wsl_distro_list,

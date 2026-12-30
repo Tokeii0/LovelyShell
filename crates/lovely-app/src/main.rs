@@ -8,11 +8,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use cpui::{Locale, MotionEffect, Options};
 use lovely_config::{AppPaths, ConfigManager};
+use lovely_term::sync_prompt_env_file;
 use lovely_ui::app::LovelyApp;
 use lovely_ui::{UiTokens, build_font_set_for};
 use lovely_win::{
-    DEFAULT_APP_ID, SingleInstanceGuard, SingleInstanceOutcome, discover_shells,
-    generate_tray_icon_bitmap, parse_ssh_config,
+    DEFAULT_APP_ID, SingleInstanceGuard, SingleInstanceOutcome, app_icon_bitmap, discover_shells,
+    parse_ssh_config,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -82,11 +83,12 @@ fn main() -> Result<()> {
 
     let cfg = config_mgr.config().clone();
     let tokens = UiTokens::from_config(&cfg);
+    let _ = sync_prompt_env_file(&cfg.terminal.prompt, cfg.theme().is_dark);
 
     let win_w = cfg.window.width.clamp(760.0, 3840.0);
     let win_h = cfg.window.height.clamp(480.0, 2160.0);
 
-    let mut options = Options::new("LovelyShell")
+    let options = Options::new("LovelyShell")
         .app_id(DEFAULT_APP_ID)
         .size(win_w, win_h)
         .min_size(760, 480)
@@ -101,11 +103,8 @@ fn main() -> Result<()> {
                 .to_cpui_theme()
                 .with_motion_effect(MotionEffect::Feedback, false),
         )
-        .fonts(build_font_set_for(&cfg.appearance));
-
-    if let Some(icon) = generate_tray_icon_bitmap(64) {
-        options = options.icon(icon);
-    }
+        .fonts(build_font_set_for(&cfg.appearance))
+        .icon(app_icon_bitmap());
 
     let app = LovelyApp::new_live(config_mgr, discovered_ssh, single_instance, initial_cwd);
     cpui::run(options, app).context("LovelyShell 主循环异常退出")?;

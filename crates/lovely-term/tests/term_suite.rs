@@ -7,16 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use lovely_config::{
-    ShellKind, ShellProfile, default_log_highlight_rules,
+    PromptConfig, PromptStyle, ShellKind, ShellProfile, default_log_highlight_rules,
 };
 use lovely_term::{
-    ClosePaneResult, FocusDirection, GutterCommandStatus, InputModifiers, LeafPersistInfo,
-    LinkTarget, LogHighlighter, MouseAction, MouseButton, OscEvent, OscInterceptor, PaneId, RectF,
-    SearchState, SelectionType, SessionOptions, Side, SplitAxis, SplitNode, SplitterPath, TermKey,
-    TermModeFlags, TermWakeupEvent, TerminalSession, detect_link_at, detect_links_in_line,
+    BASH_INIT_SCRIPT, ClosePaneResult, FocusDirection, GutterCommandStatus, InputModifiers,
+    LeafPersistInfo, LinkTarget, LogHighlighter, MouseAction, MouseButton, OscEvent,
+    OscInterceptor, PWSH_INIT_SCRIPT, PaneId, RectF, SearchState, SelectionType, SessionOptions,
+    Side, SplitAxis, SplitNode, SplitterPath, TermColor, TermKey, TermModeFlags, TermWakeupEvent,
+    TerminalSession, ZSH_RC_SCRIPT, build_cmd_prompt_env, detect_link_at, detect_links_in_line,
     encode_alternate_scroll, encode_focus, encode_key, encode_mouse_sgr, encode_paste,
-    parse_osc7_cwd, parse_porcelain_v2, prepare_launch_in_dir, query_git_status,
-    truncate_tail_utf8, unescape_osc633_e,
+    parse_osc7_cwd, parse_porcelain_v2, prepare_launch_in_dir, prepare_launch_in_dir_with_prompt,
+    query_git_status, sync_prompt_env_file_in_dir, truncate_tail_utf8, unescape_osc633_e,
 };
 use uuid::Uuid;
 
@@ -818,6 +819,317 @@ fn live_powershell_conpty_zero_invasive_osc_integration_and_clean_close() {
 
     let t0 = Instant::now();
     session.kill_and_wait();
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "PowerShell ConPTY teardown took too long: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn prompt_env_sync_script_hygiene_and_cmd_prompt_generation() {
+    let dir = std::env::temp_dir().join(format!("lovelyshell-prompt-test-{}", Uuid::new_v4()));
+
+    // 1. Atomic LF-only `prompt.env` serialization & threshold clamping.
+    let cfg = PromptConfig {
+        style: PromptStyle::Starship,
+        show_git: true,
+        show_duration: false,
+        show_exit_code: true,
+        nerd_icons: true,
+        duration_threshold_ms: 42, // clamped to 100
+    };
+    let env_path = sync_prompt_env_file_in_dir(&dir, &cfg, false).expect("sync prompt.env");
+    let raw = std::fs::read(&env_path).expect("read prompt.env");
+    assert!(!raw.contains(&b'\r'), "prompt.env must be strictly LF-only");
+    let text = String::from_utf8(raw).expect("valid utf-8");
+    assert!(text.contains("LOVELYSHELL_PROMPT_STYLE=starship\n"));
+    assert!(text.contains("LOVELYSHELL_PROMPT_GIT=1\n"));
+    assert!(text.contains("LOVELYSHELL_PROMPT_DURATION=0\n"));
+    assert!(text.contains("LOVELYSHELL_PROMPT_EXIT=1\n"));
+    assert!(text.contains("LOVELYSHELL_PROMPT_NERD=1\n"));
+    assert!(text.contains("LOVELYSHELL_PROMPT_THRESHOLD_MS=100\n"));
+    assert!(text.contains("LOVELYSHELL_PROMPT_DARK=0\n"));
+
+    // 2. Script hygiene: PS 5.1 compatibility (no PS7-only `` `e ``) & LF-only POSIX scripts.
+    assert!(
+        !PWSH_INIT_SCRIPT.contains("`e"),
+        "PWSH_INIT_SCRIPT must never use PS7-only backtick-e escape"
+    );
+    assert!(PWSH_INIT_SCRIPT.contains("[char]0x1b"));
+    assert!(PWSH_INIT_SCRIPT.contains("[char]0xE0B6"));
+    assert!(PWSH_INIT_SCRIPT.contains("[char]0xE0B0"));
+    assert!(PWSH_INIT_SCRIPT.contains("[char]0xE0B4"));
+    assert!(PWSH_INIT_SCRIPT.contains("[char]0xE0A0"));
+    assert!(PWSH_INIT_SCRIPT.contains("System.Diagnostics.Stopwatch"));
+    assert!(!BASH_INIT_SCRIPT.contains('\r'), "BASH_INIT_SCRIPT must be LF-only");
+    assert!(BASH_INIT_SCRIPT.contains("\\[${esc}["));
+    assert!(!ZSH_RC_SCRIPT.contains('\r'), "ZSH_RC_SCRIPT must be LF-only");
+    assert!(ZSH_RC_SCRIPT.contains("%{${esc}["));
+
+    // 3. CMD `PROMPT` env generation for all 4 styles & dark/light modes.
+    let pl_dark = build_cmd_prompt_env(&PromptConfig::default(), true).expect("powerline dark");
+    assert!(pl_dark.contains("$E[38;2;"));
+    assert!(pl_dark.contains('\u{E0B6}'));
+    assert!(pl_dark.contains('\u{E0B4}'));
+    assert!(pl_dark.contains('\u{276F}'));
+    assert!(pl_dark.contains("$P"));
+
+    let pl_light = build_cmd_prompt_env(&PromptConfig::default(), false).expect("powerline light");
+    assert_ne!(pl_dark, pl_light, "dark & light CMD prompts must adapt palette");
+
+    let star = build_cmd_prompt_env(
+        &PromptConfig {
+            style: PromptStyle::Starship,
+            ..PromptConfig::default()
+        },
+        true,
+    )
+    .expect("starship");
+    assert!(star.contains("$P") && star.contains('\u{276F}') && !star.contains('\u{E0B6}'));
+
+    let minimal = build_cmd_prompt_env(
+        &PromptConfig {
+            style: PromptStyle::Minimal,
+            ..PromptConfig::default()
+        },
+        true,
+    )
+    .expect("minimal");
+    assert!(minimal.contains("$P") && minimal.contains('\u{276F}'));
+
+    let off = build_cmd_prompt_env(
+        &PromptConfig {
+            style: PromptStyle::Off,
+            ..PromptConfig::default()
+        },
+        true,
+    );
+    assert!(off.is_none(), "PromptStyle::Off must not override CMD PROMPT");
+
+    // 4. `prepare_launch_in_dir_with_prompt` propagates prompt.env, WSLENV, and CMD PROMPT.
+    let base_prof = ShellProfile {
+        id: "wsl-test".into(),
+        name: "WSL".into(),
+        shell_kind: ShellKind::Wsl,
+        program: "wsl.exe".into(),
+        args: vec![],
+        working_dir: None,
+        env: BTreeMap::new(),
+        shell_integration: true,
+        icon: "terminal".into(),
+        wsl_distro: Some("Ubuntu".into()),
+        auto_discovered: true,
+    };
+    let wsl_spec = prepare_launch_in_dir_with_prompt(&base_prof, &dir, &PromptConfig::default(), true);
+    assert!(wsl_spec.env.contains_key("LOVELYSHELL_PROMPT_FILE"));
+    assert_eq!(
+        wsl_spec.env.get("LOVELYSHELL_PROMPT_STYLE").map(String::as_str),
+        Some("powerline")
+    );
+    let wslenv = wsl_spec.env.get("WSLENV").expect("WSLENV present");
+    assert!(wslenv.contains("LOVELYSHELL_PROMPT_FILE/p"));
+    assert!(wslenv.contains("LOVELYSHELL_PROMPT_STYLE"));
+
+    let cmd_prof = ShellProfile {
+        shell_kind: ShellKind::Cmd,
+        program: "cmd.exe".into(),
+        shell_integration: false,
+        ..base_prof.clone()
+    };
+    let cmd_spec = prepare_launch_in_dir_with_prompt(&cmd_prof, &dir, &PromptConfig::default(), true);
+    assert!(!cmd_spec.integration_injected);
+    assert!(cmd_spec.env.get("PROMPT").is_some_and(|p| p.contains('\u{E0B6}')));
+    let cmd_off = prepare_launch_in_dir_with_prompt(
+        &cmd_prof,
+        &dir,
+        &PromptConfig {
+            style: PromptStyle::Off,
+            ..PromptConfig::default()
+        },
+        true,
+    );
+    assert!(!cmd_off.env.contains_key("PROMPT"));
+
+    // 5. If Git Bash is installed on this Windows host, syntax-check `bash.sh` via `bash -n`
+    //    and dry-run `__ls_build_ps1` across powerline/starship/minimal/off!
+    let git_bash_exe = Path::new(r"C:\Program Files\Git\bin\bash.exe");
+    if git_bash_exe.is_file() {
+        let bash_script = dir.join("bash.sh");
+        assert!(bash_script.is_file());
+        let syntax = std::process::Command::new(git_bash_exe)
+            .arg("-n")
+            .arg(&bash_script)
+            .output()
+            .expect("run git bash -n");
+        assert!(
+            syntax.status.success(),
+            "bash -n failed: {}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
+
+        let script_posix = bash_script.to_string_lossy().replace('\\', "/");
+        let dry_run = std::process::Command::new(git_bash_exe)
+            .args([
+                "-c",
+                &format!(
+                    "PS1='$ '; source '{script_posix}'; \
+                     LOVELYSHELL_PROMPT_FILE=''; \
+                     LOVELYSHELL_PROMPT_STYLE=powerline __ls_build_ps1; [[ \"$PS1\" == *'133;A'* && \"$PS1\" == *'\\[\\x1b['* || \"$PS1\" == *$'\\xee\\x82\\xb6'* ]] || exit 11; \
+                     LOVELYSHELL_PROMPT_STYLE=starship __ls_build_ps1; [[ \"$PS1\" == *$'\\xe2\\x9d\\xaf'* ]] || exit 12; \
+                     LOVELYSHELL_PROMPT_STYLE=minimal __ls_build_ps1; [[ \"$PS1\" == *$'\\xe2\\x9d\\xaf'* ]] || exit 13; \
+                     LOVELYSHELL_PROMPT_STYLE=off __ls_build_ps1; [[ \"$PS1\" == *'$ '* ]] || exit 14"
+                ),
+            ])
+            .output()
+            .expect("run git bash dry-run");
+        assert!(
+            dry_run.status.success(),
+            "git bash prompt dry-run failed ({:?}): {}",
+            dry_run.status.code(),
+            String::from_utf8_lossy(&dry_run.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_powershell_conpty_default_powerline_prompt_emits_truecolor_glyphs_and_osc() {
+    // Use a test-private `prompt.env` so parallel tests never race on the shared temp file,
+    // and we can verify live hot-reload from `powerline` -> `starship` on the next Enter!
+    let hot_dir = std::env::temp_dir().join(format!("lovelyshell-ps5-hot-{}", Uuid::new_v4()));
+    let hot_env_file = sync_prompt_env_file_in_dir(&hot_dir, &PromptConfig::default(), true)
+        .expect("write initial prompt.env");
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "LOVELYSHELL_PROMPT_FILE".to_string(),
+        hot_env_file.to_string_lossy().into_owned(),
+    );
+
+    let profile = ShellProfile {
+        id: "ps5-powerline-live".into(),
+        name: "Windows PowerShell".into(),
+        shell_kind: ShellKind::PowerShell5,
+        program: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+        args: vec!["-NoProfile".into()],
+        working_dir: Some(env!("CARGO_MANIFEST_DIR").to_string()),
+        env,
+        shell_integration: true,
+        icon: "terminal".into(),
+        wsl_distro: None,
+        auto_discovered: false,
+    };
+
+    let session = TerminalSession::spawn_with_prompt(
+        &profile,
+        120,
+        24,
+        SessionOptions::default(),
+        &PromptConfig::default(),
+        Arc::new(|_| {}),
+    )
+    .expect("spawn powershell.exe with powerline prompt");
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut found_glyphs = false;
+    let mut found_git_glyph = false;
+    let mut found_truecolor = false;
+    while Instant::now() < deadline {
+        if session.shell_integration_active() && session.cwd().is_some() {
+            let snap = session.snapshot();
+            let all_text: String = (0..snap.rows)
+                .map(|r| snap.line_text(r))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let has_pl_l = all_text.contains('\u{E0B6}');
+            let has_pl_a = all_text.contains('\u{E0B0}');
+            let has_pl_r = all_text.contains('\u{E0B4}');
+            let has_git = all_text.contains('\u{E0A0}');
+            let has_chev = all_text.contains('\u{276F}');
+            let has_rgb = snap
+                .cells
+                .iter()
+                .any(|c| matches!(c.fg, TermColor::Rgb(_, _, _)) || matches!(c.bg, TermColor::Rgb(_, _, _)));
+            if has_pl_l && has_pl_r && has_chev && has_rgb {
+                found_glyphs = true;
+                found_git_glyph = has_pl_a && has_git;
+                found_truecolor = true;
+                if found_git_glyph {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let debug_dump: String = {
+        let snap = session.snapshot();
+        (0..snap.rows)
+            .map(|r| snap.line_text(r))
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    assert!(
+        session.shell_integration_active(),
+        "expected OSC 133 active; screen: {debug_dump}"
+    );
+    assert!(
+        session.cwd().is_some(),
+        "expected OSC 7 CWD; screen: {debug_dump}"
+    );
+    assert!(
+        found_glyphs,
+        "expected Powerline glyphs U+E0B6/U+E0B4/U+276F in live PS 5.1 prompt; screen: {debug_dump}"
+    );
+    assert!(
+        found_git_glyph,
+        "expected Git branch glyph U+E0A0 + arrow U+E0B0 inside workspace git repo; screen: {debug_dump}"
+    );
+    assert!(
+        found_truecolor,
+        "expected TrueColor RGB cells in live PS 5.1 Powerline prompt; screen: {debug_dump}"
+    );
+
+    // Hot-reload test: switch `prompt.env` to `Starship` (light mode) and press Enter on the
+    // ALREADY-OPEN PowerShell 5.1 session — next prompt must render without U+E0B6 pills!
+    sync_prompt_env_file_in_dir(
+        &hot_dir,
+        &PromptConfig {
+            style: PromptStyle::Starship,
+            ..PromptConfig::default()
+        },
+        false,
+    )
+    .expect("update prompt.env to starship");
+    session.write_bytes(b"Write-Output 'HOT_RELOAD_CHECK'\r");
+
+    let hot_deadline = Instant::now() + Duration::from_secs(8);
+    let mut saw_starship_prompt = false;
+    while Instant::now() < hot_deadline {
+        let snap = session.snapshot();
+        let lines: Vec<String> = (0..snap.rows).map(|r| snap.line_text(r)).collect();
+        if let Some(marker_row) = lines.iter().position(|l| l.contains("HOT_RELOAD_CHECK"))
+            && lines[(marker_row + 1)..].iter().any(|l| {
+                l.contains('\u{276F}') && !l.contains('\u{E0B6}') && !l.contains('\u{E0B4}')
+            })
+        {
+            saw_starship_prompt = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_starship_prompt,
+        "expected live hot-reloaded Starship prompt (no U+E0B6/U+E0B4) after updating prompt.env"
+    );
+
+    let t0 = Instant::now();
+    session.kill_and_wait();
+    let _ = std::fs::remove_dir_all(&hot_dir);
     assert!(
         t0.elapsed() < Duration::from_secs(4),
         "PowerShell ConPTY teardown took too long: {:?}",

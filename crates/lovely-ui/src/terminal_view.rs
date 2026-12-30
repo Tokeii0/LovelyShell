@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    CellSpan, Color, CursorIcon, Font, Frame, Key, KeyCode as CpuiKeyCode, Mods, Rect, Shortcut,
-    Sizing, Ui,
+    CellSpan, Color, CursorIcon, FillRule, Font, Frame, Key, KeyCode as CpuiKeyCode, LineCap,
+    LineJoin, Mods, Path, Rect, Shortcut, Sizing, StrokeStyle, Ui,
 };
 use lovely_config::{CursorStyle, ThemePalette};
 use lovely_term::{
@@ -989,18 +989,18 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
                 let effective_bg = resolve_cell_bg(cell, tokens, palette);
                 if effective_bg != bg_run_color {
                     if let Some(bg_col) = bg_run_color {
-                        let rx = grid_x + bg_run_start as f32 * cell_w;
-                        let rw = (col - bg_run_start) as f32 * cell_w;
-                        frame.rect(Rect::new(rx, row_y, rw, line_h), bg_col);
+                        let rx0 = grid_x + bg_run_start as f32 * cell_w;
+                        let rx1 = grid_x + col as f32 * cell_w;
+                        frame.rect(Rect::new(rx0, row_y, rx1 - rx0, line_h), bg_col);
                     }
                     bg_run_start = col;
                     bg_run_color = effective_bg;
                 }
             }
             if let Some(bg_col) = bg_run_color {
-                let rx = grid_x + bg_run_start as f32 * cell_w;
-                let rw = (row_cells.len() - bg_run_start) as f32 * cell_w;
-                frame.rect(Rect::new(rx, row_y, rw, line_h), bg_col);
+                let rx0 = grid_x + bg_run_start as f32 * cell_w;
+                let rx1 = grid_x + row_cells.len() as f32 * cell_w;
+                frame.rect(Rect::new(rx0, row_y, rx1 - rx0, line_h), bg_col);
             }
 
             // Pass B: Batched ASCII runs + single/wide/emoji/combining glyphs.
@@ -1064,8 +1064,13 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
                     );
                     let cell_x = grid_x + col as f32 * cell_w;
                     let span_cells = if cell.flags.is_wide() { 2 } else { 1 };
+                    let cell_rect = Rect::new(cell_x, row_y, cell_w * span_cells as f32, line_h);
 
-                    if let Some(ref zw) = cell.zerowidth {
+                    if cell.zerowidth.is_none()
+                        && paint_powerline_or_prompt_glyph(frame, cell_rect, cell.c, fg, clip)
+                    {
+                        // Rendered via native pixel-snapped vector geometry (zero Nerd Font needed).
+                    } else if let Some(ref zw) = cell.zerowidth {
                         cluster_buf.clear();
                         cluster_buf.push(cell.c);
                         for &ch in zw {
@@ -1218,15 +1223,28 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
                         && !cell.flags.is_hidden()
                     {
                         let span = if cell.flags.is_wide() { 2 } else { 1 };
-                        frame.cell_char(
-                            job.mono_font,
-                            (cx, cy + baseline_offset),
-                            cell_w,
-                            span,
-                            cell.c,
-                            tokens.cursor_text,
-                            clip,
-                        );
+                        let cursor_rect = Rect::new(cx, cy, cw, line_h);
+                        if cell.zerowidth.is_none()
+                            && paint_powerline_or_prompt_glyph(
+                                frame,
+                                cursor_rect,
+                                cell.c,
+                                tokens.cursor_text,
+                                clip,
+                            )
+                        {
+                            // Native vector Powerline/prompt glyph under block cursor.
+                        } else {
+                            frame.cell_char(
+                                job.mono_font,
+                                (cx, cy + baseline_offset),
+                                cell_w,
+                                span,
+                                cell.c,
+                                tokens.cursor_text,
+                                clip,
+                            );
+                        }
                     }
                 }
                 CursorKind::HollowBlock => {
@@ -1299,6 +1317,255 @@ pub fn paint_terminal_pane(frame: &mut Frame<'_>, rect: Rect, job: &PanePaintJob
             frame.rect(rect, veil);
         }
     });
+}
+
+/// Cubic Bézier constant approximating a 90° circular/elliptical arc (`4/3 * (sqrt(2) - 1)`).
+const BEZIER_ARC_KAPPA: f32 = 0.552_284_8;
+
+#[inline]
+fn snap_edge_to_pixel(v: f32, scale: f32) -> f32 {
+    let scaled = v * scale;
+    let floor = scaled.floor();
+    let rounded = if scaled - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    };
+    rounded / scale
+}
+
+/// Draw crisp, pixel-snapped native vector geometry for Powerline dividers/pill caps
+/// (`U+E0B0..=U+E0BF`) and the core Git branch prompt symbol (`U+E0A0`), returning `true`
+/// if handled.
+///
+/// Snaps cell edges using the same half-up physical pixel rounding as [`Frame::rect`] and
+/// extends solid edge-joining glyphs by `0.5px` into the adjacent segment so colored
+/// Powerline capsules render with zero seams at 1.0×, 1.25×, and 1.5× DPI scaling on any font.
+pub fn paint_powerline_or_prompt_glyph(
+    frame: &mut Frame<'_>,
+    cell_rect: Rect,
+    ch: char,
+    fg_color: Color,
+    clip: Rect,
+) -> bool {
+    if !matches!(ch, '\u{E0A0}' | '\u{E0B0}'..='\u{E0BF}') {
+        return false;
+    }
+    if cell_rect.w <= 0.0 || cell_rect.h <= 0.0 {
+        return true;
+    }
+
+    let scale = frame.scale().max(0.5);
+    let x0 = snap_edge_to_pixel(cell_rect.x, scale);
+    let y0 = snap_edge_to_pixel(cell_rect.y, scale);
+    let x1 = snap_edge_to_pixel(cell_rect.right(), scale);
+    let y1 = snap_edge_to_pixel(cell_rect.bottom(), scale);
+    let w = (x1 - x0).max(1.0 / scale);
+    let h = (y1 - y0).max(1.0 / scale);
+    let cy = (y0 + y1) * 0.5;
+    let overlap = 0.5_f32.min(w * 0.25);
+
+    let cell_clip = Rect::new(x0, y0, w, h).intersect(clip);
+    let joined_clip = Rect::new(x0 - overlap, y0, w + overlap * 2.0, h).intersect(clip);
+    let stroke_w = (w * 0.14).clamp(1.0, 2.0);
+    let stroke_style = StrokeStyle::new(stroke_w)
+        .cap(LineCap::Round)
+        .join(LineJoin::Round);
+
+    let mut path = Path::new();
+
+    match ch {
+        //  Right-pointing solid triangle (extends 0.5px left into adjacent colored block).
+        '\u{E0B0}' => {
+            path.move_to(x0 - overlap, y0)
+                .line_to(x0, y0)
+                .line_to(x1, cy)
+                .line_to(x0, y1)
+                .line_to(x0 - overlap, y1)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color, joined_clip);
+        }
+        //  Right-pointing thin chevron.
+        '\u{E0B1}' => {
+            let ix = (stroke_w * 0.6).min(w * 0.22);
+            let iy = (stroke_w * 0.55).min(h * 0.12);
+            path.move_to(x0 + ix, y0 + iy)
+                .line_to(x1 - ix, cy)
+                .line_to(x0 + ix, y1 - iy);
+            frame.stroke_path(&path, stroke_style, fg_color, cell_clip);
+        }
+        //  Left-pointing solid triangle (extends 0.5px right into adjacent colored block).
+        '\u{E0B2}' => {
+            path.move_to(x1 + overlap, y0)
+                .line_to(x1, y0)
+                .line_to(x0, cy)
+                .line_to(x1, y1)
+                .line_to(x1 + overlap, y1)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color, joined_clip);
+        }
+        //  Left-pointing thin chevron.
+        '\u{E0B3}' => {
+            let ix = (stroke_w * 0.6).min(w * 0.22);
+            let iy = (stroke_w * 0.55).min(h * 0.12);
+            path.move_to(x1 - ix, y0 + iy)
+                .line_to(x0 + ix, cy)
+                .line_to(x1 - ix, y1 - iy);
+            frame.stroke_path(&path, stroke_style, fg_color, cell_clip);
+        }
+        //  Right half-circle pill cap (smooth half-ellipse, extends 0.5px left).
+        '\u{E0B4}' => {
+            let ry = h * 0.5;
+            let kx = w * BEZIER_ARC_KAPPA;
+            let ky = ry * BEZIER_ARC_KAPPA;
+            path.move_to(x0 - overlap, y0)
+                .line_to(x0, y0)
+                .cubic_to(x0 + kx, y0, x1, cy - ky, x1, cy)
+                .cubic_to(x1, cy + ky, x0 + kx, y1, x0, y1)
+                .line_to(x0 - overlap, y1)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color, joined_clip);
+        }
+        //  Right half-circle thin arc.
+        '\u{E0B5}' => {
+            let ix = (stroke_w * 0.55).min(w * 0.2);
+            let iy = (stroke_w * 0.55).min(h * 0.12);
+            let lx = x0 + ix;
+            let rx_end = (x1 - ix).max(lx + 0.5);
+            let ty = y0 + iy;
+            let by = (y1 - iy).max(ty + 1.0);
+            let rx = rx_end - lx;
+            let ry = (by - ty) * 0.5;
+            let kx = rx * BEZIER_ARC_KAPPA;
+            let ky = ry * BEZIER_ARC_KAPPA;
+            path.move_to(lx, ty)
+                .cubic_to(lx + kx, ty, rx_end, cy - ky, rx_end, cy)
+                .cubic_to(rx_end, cy + ky, lx + kx, by, lx, by);
+            frame.stroke_path(&path, stroke_style, fg_color, cell_clip);
+        }
+        //  Left half-circle pill cap (smooth half-ellipse, extends 0.5px right).
+        '\u{E0B6}' => {
+            let ry = h * 0.5;
+            let kx = w * BEZIER_ARC_KAPPA;
+            let ky = ry * BEZIER_ARC_KAPPA;
+            path.move_to(x1 + overlap, y0)
+                .line_to(x1, y0)
+                .cubic_to(x1 - kx, y0, x0, cy - ky, x0, cy)
+                .cubic_to(x0, cy + ky, x1 - kx, y1, x1, y1)
+                .line_to(x1 + overlap, y1)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color, joined_clip);
+        }
+        //  Left half-circle thin arc.
+        '\u{E0B7}' => {
+            let ix = (stroke_w * 0.55).min(w * 0.2);
+            let iy = (stroke_w * 0.55).min(h * 0.12);
+            let lx = x0 + ix;
+            let rx_end = (x1 - ix).max(lx + 0.5);
+            let ty = y0 + iy;
+            let by = (y1 - iy).max(ty + 1.0);
+            let rx = rx_end - lx;
+            let ry = (by - ty) * 0.5;
+            let kx = rx * BEZIER_ARC_KAPPA;
+            let ky = ry * BEZIER_ARC_KAPPA;
+            path.move_to(rx_end, ty)
+                .cubic_to(rx_end - kx, ty, lx, cy - ky, lx, cy)
+                .cubic_to(lx, cy + ky, rx_end - kx, by, rx_end, by);
+            frame.stroke_path(&path, stroke_style, fg_color, cell_clip);
+        }
+        //  Lower-left solid triangle (\ diagonal).
+        '\u{E0B8}' => {
+            path.move_to(x0 - overlap, y0)
+                .line_to(x0, y0)
+                .line_to(x1, y1)
+                .line_to(x0 - overlap, y1)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color, joined_clip);
+        }
+        //  /  Thin backslash diagonal divider (\).
+        '\u{E0B9}' | '\u{E0BF}' => {
+            let ix = (stroke_w * 0.5).min(w * 0.2);
+            let iy = (stroke_w * 0.5).min(h * 0.1);
+            path.move_to(x0 + ix, y0 + iy).line_to(x1 - ix, y1 - iy);
+            frame.stroke_path(&path, stroke_style, fg_color, cell_clip);
+        }
+        //  Lower-right solid triangle (/ diagonal).
+        '\u{E0BA}' => {
+            path.move_to(x1 + overlap, y0)
+                .line_to(x1 + overlap, y1)
+                .line_to(x0, y1)
+                .line_to(x1, y0)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color, joined_clip);
+        }
+        //  /  Thin slash diagonal divider (/).
+        '\u{E0BB}' | '\u{E0BD}' => {
+            let ix = (stroke_w * 0.5).min(w * 0.2);
+            let iy = (stroke_w * 0.5).min(h * 0.1);
+            path.move_to(x0 + ix, y1 - iy).line_to(x1 - ix, y0 + iy);
+            frame.stroke_path(&path, stroke_style, fg_color, cell_clip);
+        }
+        //  Upper-left solid triangle (/ diagonal).
+        '\u{E0BC}' => {
+            path.move_to(x0 - overlap, y0)
+                .line_to(x1, y0)
+                .line_to(x0, y1)
+                .line_to(x0 - overlap, y1)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color, joined_clip);
+        }
+        //  Upper-right solid triangle (\ diagonal).
+        '\u{E0BE}' => {
+            path.move_to(x0, y0)
+                .line_to(x1 + overlap, y0)
+                .line_to(x1 + overlap, y1)
+                .line_to(x1, y1)
+                .close();
+            frame.fill_path(&path, FillRule::NonZero, fg_color, joined_clip);
+        }
+        //  Minimalist vector Git branch symbol (vertical stem + curved branch + 3 circular nodes).
+        '\u{E0A0}' => {
+            let cx = (x0 + x1) * 0.5;
+            let iw = w * 0.86;
+            let ih = (w * 1.38).min(h * 0.64);
+            let left_x = cx - iw * 0.30;
+            let right_x = cx + iw * 0.30;
+            let top_y = cy - ih * 0.42;
+            let bot_y = cy + ih * 0.42;
+            let branch_y = top_y + ih * 0.10;
+            let merge_y = bot_y - ih * 0.20;
+            let node_r = (w * 0.17).clamp(1.2, 2.6);
+            let git_stroke_w = (w * 0.15).clamp(1.1, 2.1);
+            let git_style = StrokeStyle::new(git_stroke_w)
+                .cap(LineCap::Round)
+                .join(LineJoin::Round);
+
+            path.move_to(left_x, top_y + node_r * 0.5)
+                .line_to(left_x, bot_y - node_r * 0.5)
+                .move_to(right_x, branch_y + node_r * 0.5)
+                .cubic_to(
+                    right_x,
+                    cy + ih * 0.10,
+                    left_x,
+                    cy - ih * 0.02,
+                    left_x,
+                    merge_y,
+                );
+            frame.stroke_path(&path, git_style, fg_color, cell_clip);
+
+            for (nx, ny) in [(left_x, top_y), (left_x, bot_y), (right_x, branch_y)] {
+                frame.rect_clipped(
+                    Rect::new(nx - node_r, ny - node_r, node_r * 2.0, node_r * 2.0),
+                    node_r,
+                    fg_color,
+                    cell_clip,
+                );
+            }
+        }
+        _ => return false,
+    }
+
+    true
 }
 
 /// Blit the aligned sub-rectangle of `wp.rgba` covering `rect` relative to `wp.origin_logical`,

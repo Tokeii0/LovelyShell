@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use cpui::{AppControl, Bitmap, Key, KeyCode, Mods, Shortcut, Waker, Window};
 use cpui_desktop::{
@@ -98,107 +99,163 @@ const MENU_ID_NEW_TAB: &str = "new-tab";
 const MENU_ID_SETTINGS: &str = "settings";
 const MENU_ID_QUIT: &str = "quit";
 
-/// Programmatically render a crisp Win11-style rounded terminal icon (`size` × `size` RGBA).
-///
-/// Features a softly rounded dark slate tile (`#1A1D23`) with a 1px `#6EA8FE` border and
-/// clean `>_` prompt glyph so the tray and window icon require zero external asset files.
+/// Embedded 64×64 RGBA PNG of LovelyShell's chibi mascot icon.
+static APP_ICON_64_PNG: &[u8] = include_bytes!("../../../assets/icon_64.png");
+static APP_ICON_64_CACHE: OnceLock<Bitmap> = OnceLock::new();
+static APP_ICON_32_CACHE: OnceLock<Bitmap> = OnceLock::new();
+
+/// Return LovelyShell's cached 64×64 RGBA mascot [`Bitmap`] for `Options::icon` and the custom titlebar.
+pub fn app_icon_bitmap() -> Bitmap {
+    APP_ICON_64_CACHE
+        .get_or_init(|| {
+            Bitmap::from_png(APP_ICON_64_PNG)
+                .expect("embedded assets/icon_64.png must be a valid PNG")
+        })
+        .clone()
+}
+
+/// Return LovelyShell's cached 32×32 RGBA mascot [`Bitmap`] for the Windows system tray.
+pub fn app_icon_small_bitmap() -> Bitmap {
+    APP_ICON_32_CACHE
+        .get_or_init(|| {
+            let rgba = generate_tray_icon_rgba(32);
+            Bitmap::from_rgba(32, 32, rgba).expect("32×32 mascot icon bitmap")
+        })
+        .clone()
+}
+
+/// Resample LovelyShell's embedded 64×64 mascot RGBA icon to `size × size` non-premultiplied RGBA
+/// using premultiplied-alpha filtering so transparent edges stay crisp with zero color halos.
 pub fn generate_tray_icon_rgba(size: u32) -> Vec<u8> {
     let size = size.max(1);
-    let s = size as f32;
-    let mut rgba = vec![0u8; (size as usize) * (size as usize) * 4];
+    let src = app_icon_bitmap();
+    let (src_w, src_h) = src.size();
+    let src_rgba = src.rgba();
 
-    let pad = s * 0.0625;
-    let half = (s - 2.0 * pad) * 0.5;
-    let cx = s * 0.5;
-    let cy = s * 0.5;
-    let radius = (s * 0.22).max(2.0);
-    let border_w = (s * 0.055).max(1.0);
-
-    // Prompt glyph geometry in normalized [0..1] coordinates
-    let stroke = (s * 0.075).max(1.2);
-    let chevron_a = (s * 0.27, s * 0.34);
-    let chevron_b = (s * 0.46, s * 0.50);
-    let chevron_c = (s * 0.27, s * 0.66);
-    let bar_a = (s * 0.52, s * 0.64);
-    let bar_b = (s * 0.74, s * 0.64);
-
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-
-            // Signed distance to rounded rectangle
-            let dx = (px - cx).abs() - (half - radius);
-            let dy = (py - cy).abs() - (half - radius);
-            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-            let inside = dx.max(dy).min(0.0);
-            let sdf = outside + inside - radius;
-
-            let tile_alpha = (0.5 - sdf).clamp(0.0, 1.0);
-            if tile_alpha <= 0.0 {
-                continue;
-            }
-
-            // Base slate fill (#1A1D23) with subtle top-to-bottom depth
-            let t = py / s;
-            let mut r = 26.0 + (20.0 - 26.0) * t;
-            let mut g = 29.0 + (23.0 - 29.0) * t;
-            let mut b = 35.0 + (30.0 - 35.0) * t;
-
-            // Subtle accent-tinted inner rim (#6EA8FE @ 45%)
-            let border_t = ((sdf + border_w) / border_w).clamp(0.0, 1.0);
-            if border_t > 0.0 {
-                let mix = border_t * 0.45;
-                r = r + (110.0 - r) * mix;
-                g = g + (168.0 - g) * mix;
-                b = b + (254.0 - b) * mix;
-            }
-
-            // Chevron `>` in bright mist foreground (#E2E6EE)
-            let d_chev = dist_segment((px, py), chevron_a, chevron_b)
-                .min(dist_segment((px, py), chevron_b, chevron_c));
-            let chev_alpha = (stroke * 0.5 + 0.5 - d_chev).clamp(0.0, 1.0);
-            if chev_alpha > 0.0 {
-                r = r + (226.0 - r) * chev_alpha;
-                g = g + (230.0 - g) * chev_alpha;
-                b = b + (238.0 - b) * chev_alpha;
-            }
-
-            // Cursor underscore `_` in soft blue accent (#6EA8FE)
-            let d_bar = dist_segment((px, py), bar_a, bar_b);
-            let bar_alpha = (stroke * 0.5 + 0.5 - d_bar).clamp(0.0, 1.0);
-            if bar_alpha > 0.0 {
-                r = r + (110.0 - r) * bar_alpha;
-                g = g + (168.0 - g) * bar_alpha;
-                b = b + (254.0 - b) * bar_alpha;
-            }
-
-            let idx = ((y as usize) * (size as usize) + (x as usize)) * 4;
-            rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 3] = (tile_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
+    if size == src_w && size == src_h {
+        return src_rgba.to_vec();
     }
 
-    rgba
+    resample_rgba_premultiplied(src_rgba, src_w, src_h, size, size)
 }
 
 /// Create a CPUI [`Bitmap`] from [`generate_tray_icon_rgba`].
 pub fn generate_tray_icon_bitmap(size: u32) -> Option<Bitmap> {
     let size = size.max(1);
+    if size == 64 {
+        return Some(app_icon_bitmap());
+    }
+    if size == 32 {
+        return Some(app_icon_small_bitmap());
+    }
     Bitmap::from_rgba(size, size, generate_tray_icon_rgba(size))
 }
 
-fn dist_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
-    let len_sq = vx * vx + vy * vy;
-    if len_sq <= 1e-6 {
-        return ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt();
+fn resample_rgba_premultiplied(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+
+    // Area box filter when downscaling (e.g. 64->32 or 64->16) for sharp icon detail;
+    // premultiplied bilinear when upscaling.
+    if dst_w <= src_w && dst_h <= src_h {
+        let scale_x = src_w as f32 / dst_w as f32;
+        let scale_y = src_h as f32 / dst_h as f32;
+        for y in 0..dst_h as usize {
+            let y0 = y as f32 * scale_y;
+            let y1 = (y as f32 + 1.0) * scale_y;
+            let sy_start = (y0.floor() as usize).min(sh - 1);
+            let sy_end = (y1.ceil() as usize).min(sh).max(sy_start + 1);
+            for x in 0..dst_w as usize {
+                let x0 = x as f32 * scale_x;
+                let x1 = (x as f32 + 1.0) * scale_x;
+                let sx_start = (x0.floor() as usize).min(sw - 1);
+                let sx_end = (x1.ceil() as usize).min(sw).max(sx_start + 1);
+
+                let mut acc_r = 0.0f32;
+                let mut acc_g = 0.0f32;
+                let mut acc_b = 0.0f32;
+                let mut acc_a = 0.0f32;
+                let mut acc_w = 0.0f32;
+
+                for sy in sy_start..sy_end {
+                    let wy = ((sy as f32 + 1.0).min(y1) - (sy as f32).max(y0)).max(0.0);
+                    for sx in sx_start..sx_end {
+                        let wx = ((sx as f32 + 1.0).min(x1) - (sx as f32).max(x0)).max(0.0);
+                        let w = wx * wy;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let i = (sy * sw + sx) * 4;
+                        let a = src[i + 3] as f32 / 255.0;
+                        acc_r += (src[i] as f32) * a * w;
+                        acc_g += (src[i + 1] as f32) * a * w;
+                        acc_b += (src[i + 2] as f32) * a * w;
+                        acc_a += a * w;
+                        acc_w += w;
+                    }
+                }
+
+                let out = (y * (dst_w as usize) + x) * 4;
+                if acc_w > 0.0 && acc_a > 1e-6 {
+                    let inv_a = 1.0 / acc_a;
+                    dst[out] = (acc_r * inv_a).round().clamp(0.0, 255.0) as u8;
+                    dst[out + 1] = (acc_g * inv_a).round().clamp(0.0, 255.0) as u8;
+                    dst[out + 2] = (acc_b * inv_a).round().clamp(0.0, 255.0) as u8;
+                    dst[out + 3] = ((acc_a / acc_w) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    } else {
+        for y in 0..dst_h as usize {
+            let fy = ((y as f32 + 0.5) * (src_h as f32) / (dst_h as f32) - 0.5)
+                .clamp(0.0, (src_h - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..dst_w as usize {
+                let fx = ((x as f32 + 0.5) * (src_w as f32) / (dst_w as f32) - 0.5)
+                    .clamp(0.0, (src_w - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let tx = fx - x0 as f32;
+
+                let samples = [
+                    ((y0 * sw + x0) * 4, (1.0 - tx) * (1.0 - ty)),
+                    ((y0 * sw + x1) * 4, tx * (1.0 - ty)),
+                    ((y1 * sw + x0) * 4, (1.0 - tx) * ty),
+                    ((y1 * sw + x1) * 4, tx * ty),
+                ];
+                let mut acc_r = 0.0f32;
+                let mut acc_g = 0.0f32;
+                let mut acc_b = 0.0f32;
+                let mut acc_a = 0.0f32;
+                for (idx, w) in samples {
+                    let a = src[idx + 3] as f32 / 255.0;
+                    acc_r += (src[idx] as f32) * a * w;
+                    acc_g += (src[idx + 1] as f32) * a * w;
+                    acc_b += (src[idx + 2] as f32) * a * w;
+                    acc_a += a * w;
+                }
+                let out = (y * (dst_w as usize) + x) * 4;
+                if acc_a > 1e-6 {
+                    let inv_a = 1.0 / acc_a;
+                    dst[out] = (acc_r * inv_a).round().clamp(0.0, 255.0) as u8;
+                    dst[out + 1] = (acc_g * inv_a).round().clamp(0.0, 255.0) as u8;
+                    dst[out + 2] = (acc_b * inv_a).round().clamp(0.0, 255.0) as u8;
+                    dst[out + 3] = (acc_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
     }
-    let t = (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len_sq).clamp(0.0, 1.0);
-    let (qx, qy) = (a.0 + t * vx, a.1 + t * vy);
-    ((p.0 - qx).powi(2) + (p.1 - qy).powi(2)).sqrt()
+
+    dst
 }
 
 /// Builds the Simplified Chinese tray context menu.
@@ -221,10 +278,9 @@ pub struct TrayManager {
 }
 
 impl TrayManager {
-    /// Create and register the tray icon with a generated 32×32 RGBA Win11 terminal icon.
+    /// Create and register the tray icon with the embedded 32×32 RGBA mascot icon.
     pub fn new(app_id: &str, waker: Waker) -> Result<Self> {
-        let icon = generate_tray_icon_bitmap(32)
-            .ok_or_else(|| WinError::Desktop("无法生成托盘图标".into()))?;
+        let icon = app_icon_small_bitmap();
         let inner = Tray::new(app_id, &icon)?;
         inner.wake_with(waker);
         inner.set_tooltip("LovelyShell");
@@ -561,15 +617,29 @@ mod tests {
 
     #[test]
     fn tray_icon_rgba_has_valid_dimensions_and_visible_pixels() {
+        let bmp64 = app_icon_bitmap();
+        assert_eq!(bmp64.size(), (64, 64));
+        assert_eq!(bmp64.rgba()[3], 0, "top-left corner should be transparent");
+        let center64 = (32 * 64 + 32) * 4;
+        assert!(
+            bmp64.rgba()[center64 + 3] >= 240,
+            "mascot center pixel should be opaque"
+        );
+
+        let bmp32 = app_icon_small_bitmap();
+        assert_eq!(bmp32.size(), (32, 32));
+        assert_eq!(bmp32.rgba()[3], 0);
+        let center32 = (16 * 32 + 16) * 4;
+        assert!(bmp32.rgba()[center32 + 3] >= 240);
+
         let rgba = generate_tray_icon_rgba(32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
-        // Corner pixel should be transparent (rounded corners).
         assert_eq!(rgba[3], 0);
-        // Center pixel should be opaque.
-        let center = (16 * 32 + 16) * 4;
-        assert_eq!(rgba[center + 3], 255);
-        // Bitmap construction must succeed.
+        assert!(rgba[center32 + 3] >= 240);
+
         let bmp = generate_tray_icon_bitmap(32).unwrap();
         assert_eq!(bmp.size(), (32, 32));
+        let bmp16 = generate_tray_icon_bitmap(16).unwrap();
+        assert_eq!(bmp16.size(), (16, 16));
     }
 }

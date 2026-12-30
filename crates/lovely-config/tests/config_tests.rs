@@ -66,6 +66,17 @@ fn default_config_toml_roundtrip_and_partial_defaults() {
     assert_eq!(WallpaperFit::Contain.label(), "适应");
     assert_eq!(WallpaperFit::Stretch.label(), "拉伸");
     assert_eq!(WallpaperFit::Tile.label(), "平铺");
+    assert_eq!(cfg.terminal.prompt.style, PromptStyle::Powerline);
+    assert!(cfg.terminal.prompt.show_git);
+    assert!(cfg.terminal.prompt.show_duration);
+    assert!(cfg.terminal.prompt.show_exit_code);
+    assert!(!cfg.terminal.prompt.nerd_icons);
+    assert_eq!(cfg.terminal.prompt.duration_threshold_ms, 500);
+    assert_eq!(PromptStyle::ALL.len(), 4);
+    assert_eq!(PromptStyle::Powerline.label(), "彩块");
+    assert_eq!(PromptStyle::Starship.label(), "简约");
+    assert_eq!(PromptStyle::Minimal.label(), "极简");
+    assert_eq!(PromptStyle::Off.label(), "原生");
 
     // Every built-in log highlight pattern must compile cleanly.
     assert!(cfg.log_highlights.len() >= 7);
@@ -98,6 +109,12 @@ fit = "tile"
 opacity = nan
 blur = 99.0
 
+[terminal.prompt]
+style = "starship"
+show_git = false
+nerd_icons = true
+duration_threshold_ms = 5
+
 [ai]
 provider = "ollama"
 model = "qwen2.5-coder:7b"
@@ -114,6 +131,12 @@ model = "qwen2.5-coder:7b"
     assert_eq!(parsed.ai.effective_base_url(), "http://127.0.0.1:11434");
     assert_eq!(cfg.ai.effective_base_url(), "https://api.openai.com/v1");
     assert_eq!(parsed.terminal.scrollback_lines, 10_000);
+    assert_eq!(parsed.terminal.prompt.style, PromptStyle::Starship);
+    assert!(!parsed.terminal.prompt.show_git);
+    assert!(parsed.terminal.prompt.show_duration);
+    assert!(parsed.terminal.prompt.show_exit_code);
+    assert!(parsed.terminal.prompt.nerd_icons);
+    assert_eq!(parsed.terminal.prompt.duration_threshold_ms, 5);
     assert_eq!(parsed.log_highlights.len(), default_log_highlight_rules().len());
 
     // HTTP error highlight rule matches explicit HTTP/status errors without false positives on plain numbers.
@@ -138,6 +161,11 @@ model = "qwen2.5-coder:7b"
     assert_eq!(parsed.appearance.wallpaper.path, None);
     assert!((parsed.appearance.wallpaper.opacity - 0.34).abs() < f32::EPSILON);
     assert!((parsed.appearance.wallpaper.blur - 24.0).abs() < f32::EPSILON);
+    assert_eq!(parsed.terminal.prompt.duration_threshold_ms, 100);
+
+    parsed.terminal.prompt.duration_threshold_ms = 999_999;
+    parsed.sanitize();
+    assert_eq!(parsed.terminal.prompt.duration_threshold_ms, 60_000);
 
     parsed.appearance.wallpaper.path = Some("  C:\\Wallpapers\\mist.png  ".into());
     parsed.sanitize();
@@ -324,6 +352,10 @@ window_opacity = 0.88
             mgr.apply_reloaded(cfg);
         }
         ConfigEvent::Error(err) => panic!("unexpected reload error: {err}"),
+    }
+    let wakeup_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while wakeups.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < wakeup_deadline {
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert!(wakeups.load(Ordering::SeqCst) >= 1);
     assert_eq!(mgr.config().appearance.theme_id, "rose-pine");

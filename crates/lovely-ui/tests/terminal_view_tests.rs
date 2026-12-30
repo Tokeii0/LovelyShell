@@ -748,3 +748,200 @@ fn cpui_test_wallpaper_backdrop_seamless_across_split_panes_and_preserves_ansi_b
     h.frame();
     assert!(!h.snapshot().pixels.is_empty());
 }
+
+fn cell_pixel_bounds(
+    meta: &TerminalPaneMeta,
+    state: &TerminalViewState,
+    col: usize,
+    row: usize,
+    scale: f32,
+) -> (usize, usize, usize, usize) {
+    let grid_x = meta.padding_x + lovely_ui::terminal_view::GUTTER_WIDTH;
+    let grid_y = meta.padding_y;
+    let x0 = ((grid_x + col as f32 * state.cell_w) * scale).round() as usize;
+    let x1 = ((grid_x + (col + 1) as f32 * state.cell_w) * scale).round() as usize;
+    let y0 = ((grid_y + row as f32 * state.cell_h) * scale).round() as usize;
+    let y1 = ((grid_y + (row + 1) as f32 * state.cell_h) * scale).round() as usize;
+    (x0, y0, x1, y1)
+}
+
+fn count_matching_pixels(
+    pixels: &[u32],
+    stride: usize,
+    bounds: (usize, usize, usize, usize),
+    pred: impl Fn((u8, u8, u8)) -> bool,
+) -> usize {
+    let (x0, y0, x1, y1) = bounds;
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if pred(pixel_rgb(pixels, stride, x, y)) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn cpui_test_native_vector_powerline_and_git_branch_glyphs_across_dpi_scales() {
+    let cfg = AppConfig::default();
+    let palette = cfg.theme();
+    let tokens = UiTokens::from_palette(&palette);
+    let bg_rgb = (
+        palette.terminal_bg.r,
+        palette.terminal_bg.g,
+        palette.terminal_bg.b,
+    );
+
+    // Multi-segment TrueColor Powerline prompt + all remaining Powerline dividers on row 1.
+    // Row 0 layout (col indices):
+    //   0:      '\u{E0B6}' (fg=blue #3B82F6, bg=default)
+    //   1..=15: " ~/LovelyShell " (fg=white, bg=blue #3B82F6)
+    //   16:     '\u{E0B0}' (fg=blue #3B82F6, bg=violet #8B5CF6)
+    //   17:     ' '        (fg=white, bg=violet #8B5CF6)
+    //   18:     '\u{E0A0}' (fg=white #FFFFFF, bg=violet #8B5CF6)
+    //   19..=26:" main * " (fg=white, bg=violet #8B5CF6)
+    //   27:     '\u{E0B0}' (fg=violet #8B5CF6, bg=amber #F59E0B)
+    //   28..=33:" 1.2s "   (fg=dark, bg=amber #F59E0B)
+    //   34:     '\u{E0B4}' (fg=amber #F59E0B, bg=default)
+    //   35..=37:" ❯ "      (fg=green, bg=default)
+    let prompt_bytes = concat!(
+        "\x1b[38;2;59;130;246m\u{E0B6}",
+        "\x1b[48;2;59;130;246m\x1b[38;2;255;255;255m ~/LovelyShell ",
+        "\x1b[38;2;59;130;246m\x1b[48;2;139;92;246m\u{E0B0}",
+        "\x1b[38;2;255;255;255m \u{E0A0} main * ",
+        "\x1b[38;2;139;92;246m\x1b[48;2;245;158;11m\u{E0B0}",
+        "\x1b[38;2;20;20;20m 1.2s ",
+        "\x1b[0m\x1b[38;2;245;158;11m\u{E0B4}",
+        "\x1b[38;2;74;222;128m \u{276F} \x1b[0m\r\n",
+        // Row 1: exercise every remaining Powerline chevron, thin arc, and slanted divider.
+        "\x1b[38;2;96;165;250m\u{E0B1}\u{E0B2}\u{E0B3}\u{E0B5}\u{E0B7}\u{E0B8}\u{E0B9}\u{E0BA}\u{E0BB}\u{E0BC}\u{E0BD}\u{E0BE}\u{E0BF}\x1b[0m\r\n"
+    )
+    .as_bytes();
+
+    for &scale in &[1.0_f32, 1.25_f32, 1.5_f32] {
+        let pane_id = PaneId::new();
+        let session = TerminalSession::new_headless(80, 12);
+        session.feed_bytes(prompt_bytes);
+
+        let app = SinglePaneApp {
+            meta: make_meta(pane_id, 301, true),
+            session,
+            state: TerminalViewState::new(),
+            tokens,
+            palette: palette.clone(),
+            paint_job: None,
+            actions: Vec::new(),
+            input_blocked: false,
+            wallpaper: None,
+            pending_font_swap: None,
+            last_font_swap_ok: None,
+        };
+
+        let setup = Setup::new()
+            .size(720, 260)
+            .scale(scale)
+            .theme(tokens.to_cpui_theme())
+            .fonts(build_font_set())
+            .motion(false);
+        let mut h = Harness::with(setup, app);
+        h.frame();
+        h.frame();
+
+        let snap = h.snapshot();
+        let stride = snap.width as usize;
+        let pixels = &snap.pixels;
+        assert!(!pixels.is_empty());
+
+        let is_not_bg = |rgb: (u8, u8, u8)| {
+            rgb.0.abs_diff(bg_rgb.0) > 15
+                || rgb.1.abs_diff(bg_rgb.1) > 15
+                || rgb.2.abs_diff(bg_rgb.2) > 15
+        };
+        let is_blue = |rgb: (u8, u8, u8)| rgb.2 > 180 && rgb.2 > rgb.0.saturating_add(80);
+        let is_violet = |rgb: (u8, u8, u8)| rgb.0 > 100 && rgb.2 > 180 && rgb.1 < 140;
+        let is_amber = |rgb: (u8, u8, u8)| rgb.0 > 180 && rgb.1 > 100 && rgb.2 < 80;
+        let is_white_on_violet =
+            |rgb: (u8, u8, u8)| rgb.0 > 185 && rgb.1 > 160 && rgb.2 > 220;
+
+        // 1. U+E0B6 (col 0): left half-pill cap in blue (#3B82F6) + seam-free join with col 1.
+        let b_e0b6 = cell_pixel_bounds(&h.app.meta, &h.app.state, 0, 0, scale);
+        let area_e0b6 = (b_e0b6.2 - b_e0b6.0) * (b_e0b6.3 - b_e0b6.1);
+        let blue_e0b6 = count_matching_pixels(pixels, stride, b_e0b6, is_blue);
+        assert!(
+            blue_e0b6 * 3 > area_e0b6,
+            "scale={scale}: expected smooth blue U+E0B6 half-pill, got {blue_e0b6}/{area_e0b6}"
+        );
+        for y in b_e0b6.1..b_e0b6.3 {
+            let join_l = pixel_rgb(pixels, stride, b_e0b6.2 - 1, y);
+            let join_r = pixel_rgb(pixels, stride, b_e0b6.2, y);
+            assert!(
+                is_blue(join_l) && is_blue(join_r),
+                "scale={scale}: detected vertical seam at U+E0B6|seg1 y={y}: {join_l:?} | {join_r:?}"
+            );
+        }
+
+        // 2. U+E0B0 (col 16): blue right-pointing solid triangle over violet bg + zero left seam.
+        let b_e0b0 = cell_pixel_bounds(&h.app.meta, &h.app.state, 16, 0, scale);
+        let blue_e0b0 = count_matching_pixels(pixels, stride, b_e0b0, is_blue);
+        let violet_e0b0 = count_matching_pixels(pixels, stride, b_e0b0, is_violet);
+        assert!(
+            blue_e0b0 > 15 && violet_e0b0 > 15,
+            "scale={scale}: expected blue triangle over violet bg in U+E0B0, got blue={blue_e0b0}, violet={violet_e0b0}"
+        );
+        for y in b_e0b0.1..b_e0b0.3 {
+            let join_l = pixel_rgb(pixels, stride, b_e0b0.0 - 1, y);
+            let join_r = pixel_rgb(pixels, stride, b_e0b0.0, y);
+            assert!(
+                is_blue(join_l) && is_blue(join_r),
+                "scale={scale}: detected vertical seam at seg1|U+E0B0 y={y}: {join_l:?} | {join_r:?}"
+            );
+        }
+
+        // 3. U+E0A0 (col 18): minimalist vector Git branch symbol (white glyph on violet bg).
+        let b_e0a0 = cell_pixel_bounds(&h.app.meta, &h.app.state, 18, 0, scale);
+        let git_fg = count_matching_pixels(pixels, stride, b_e0a0, is_white_on_violet);
+        let git_bg = count_matching_pixels(pixels, stride, b_e0a0, is_violet);
+        assert!(
+            git_fg >= 10 && git_bg >= 15,
+            "scale={scale}: expected crisp vector Git branch icon in U+E0A0, got fg={git_fg}, bg={git_bg}"
+        );
+
+        // 4. U+E0B0 (col 27): violet triangle over amber bg.
+        let b_e0b0_2 = cell_pixel_bounds(&h.app.meta, &h.app.state, 27, 0, scale);
+        let violet_2 = count_matching_pixels(pixels, stride, b_e0b0_2, is_violet);
+        let amber_2 = count_matching_pixels(pixels, stride, b_e0b0_2, is_amber);
+        assert!(
+            violet_2 > 15 && amber_2 > 15,
+            "scale={scale}: expected violet triangle over amber bg in second U+E0B0, got violet={violet_2}, amber={amber_2}"
+        );
+
+        // 5. U+E0B4 (col 34): right half-pill cap in amber (#F59E0B) + zero left seam.
+        let b_e0b4 = cell_pixel_bounds(&h.app.meta, &h.app.state, 34, 0, scale);
+        let area_e0b4 = (b_e0b4.2 - b_e0b4.0) * (b_e0b4.3 - b_e0b4.1);
+        let amber_e0b4 = count_matching_pixels(pixels, stride, b_e0b4, is_amber);
+        assert!(
+            amber_e0b4 * 3 > area_e0b4,
+            "scale={scale}: expected smooth amber U+E0B4 half-pill, got {amber_e0b4}/{area_e0b4}"
+        );
+        for y in b_e0b4.1..b_e0b4.3 {
+            let join_l = pixel_rgb(pixels, stride, b_e0b4.0 - 1, y);
+            let join_r = pixel_rgb(pixels, stride, b_e0b4.0, y);
+            assert!(
+                is_amber(join_l) && is_amber(join_r),
+                "scale={scale}: detected vertical seam at seg3|U+E0B4 y={y}: {join_l:?} | {join_r:?}"
+            );
+        }
+
+        // 6. Row 1: verify all 13 additional Powerline chevrons, thin arcs, and slanted triangles paint.
+        for col in 0..13 {
+            let b = cell_pixel_bounds(&h.app.meta, &h.app.state, col, 1, scale);
+            let painted = count_matching_pixels(pixels, stride, b, is_not_bg);
+            assert!(
+                painted >= 6,
+                "scale={scale}: expected non-bg vector pixels in row 1 col {col}, got {painted}"
+            );
+        }
+    }
+}

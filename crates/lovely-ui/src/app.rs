@@ -27,6 +27,7 @@ use lovely_config::{
 use lovely_term::{
     DetectedLink, FocusDirection, GitStatusInfo, GitStatusMonitor, LinkTarget, PaneId,
     SessionOptions, SplitAxis, SplitNode, TermWakeupCallback, TermWakeupEvent, TerminalSession,
+    sync_prompt_env_file,
 };
 use lovely_win::{
     DEFAULT_APP_ID, GlobalHotkeyManager, HotkeyEvent, NotificationManager, SingleInstanceGuard,
@@ -183,6 +184,7 @@ pub struct LovelyApp {
     term_rx: mpsc::Receiver<TermWakeupEvent>,
     git_monitor: Option<GitStatusMonitor>,
     demo_git_status: Option<GitStatusInfo>,
+    demo_primary_pane: Option<PaneId>,
 
     ai_client: AiClient,
     ai_messages: Vec<ChatMessage>,
@@ -312,6 +314,7 @@ impl LovelyApp {
             term_rx,
             git_monitor,
             demo_git_status: None,
+            demo_primary_pane: None,
             ai_client: AiClient::new(),
             ai_messages: Vec::new(),
             ai_error: None,
@@ -340,6 +343,8 @@ impl LovelyApp {
             wallpaper_viewport_job: None,
             last_viewport_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         };
+
+        let _ = sync_prompt_env_file(&app.config.terminal.prompt, app.palette.is_dark);
 
         let restored = app.config.terminal.restore_session
             && app.restore_saved_session(&paths);
@@ -416,6 +421,7 @@ impl LovelyApp {
                 ahead: 1,
                 behind: 0,
             }),
+            demo_primary_pane: None,
             ai_client: AiClient::new(),
             ai_messages: demo_ai_messages(),
             ai_error: None,
@@ -772,12 +778,13 @@ impl LovelyApp {
             s
         } else {
             let wakeup = self.make_term_wakeup_cb();
-            match TerminalSession::spawn_with_id(
+            match TerminalSession::spawn_with_id_and_prompt(
                 pane_id,
                 &launch_profile,
                 DEFAULT_COLS,
                 DEFAULT_ROWS,
                 options.clone(),
+                &self.config.terminal.prompt,
                 wakeup,
             ) {
                 Ok(s) => s,
@@ -1206,6 +1213,9 @@ impl LovelyApp {
     }
 
     fn apply_config_update(&mut self, mut new_cfg: AppConfig, persist: bool) {
+        let prev_prompt = self.config.terminal.prompt.clone();
+        let prev_is_dark = self.palette.is_dark;
+
         new_cfg.sanitize();
         self.config = new_cfg;
         self.palette = self.config.theme();
@@ -1213,7 +1223,39 @@ impl LovelyApp {
         self.keymap = self.config.keybinding_map();
         self.sync_wallpaper_cache();
 
+        if !self.is_headless
+            && (self.config.terminal.prompt != prev_prompt || self.palette.is_dark != prev_is_dark)
+        {
+            let _ = sync_prompt_env_file(&self.config.terminal.prompt, self.palette.is_dark);
+        }
+
         let opts = self.current_session_options();
+        if self.is_headless
+            && self.palette.is_dark != prev_is_dark
+            && let Some(primary_pid) = self.demo_primary_pane
+            && self.sessions.contains_key(&primary_pid)
+        {
+            let refreshed = TerminalSession::new_headless_with_options(
+                primary_pid,
+                62,
+                34,
+                opts.clone(),
+                None,
+            );
+            let stream = build_demo_powerline_stream(self.palette.is_dark);
+            refreshed.feed_bytes(stream.as_bytes());
+            if let Some(pane) = self.panes.get_mut(&primary_pid) {
+                pane.last_command = refreshed.last_finished_command().map(|r| LastCommandStatus {
+                    command_id: r.id,
+                    command_text: r.command_text,
+                    running: false,
+                    exit_code: r.exit_code,
+                    duration_ms: Some(1_840),
+                });
+            }
+            self.sessions.insert(primary_pid, refreshed);
+        }
+
         for session in self.sessions.values() {
             session.update_options(opts.clone());
         }
@@ -2958,26 +3000,9 @@ impl LovelyApp {
             opts.clone(),
             None,
         );
-        let left_stream = concat!(
-            "\x1b]7;file://localhost/E:/LovelyShell\x07",
-            "\x1b]133;A\x07\x1b[38;2;110;168;254mPS E:\\LovelyShell>\x1b[0m \x1b]133;B\x07",
-            "cargo test --workspace\r\n",
-            "\x1b]633;E;cargo test --workspace\x07\x1b]133;C\x07",
-            "   \x1b[1;38;2;115;201;145mCompiling\x1b[0m lovely-ui v0.1.0\r\n",
-            "    \x1b[1;38;2;115;201;145mFinished\x1b[0m `test` profile in 1.42s\r\n",
-            "     \x1b[38;2;125;207;255mRunning\x1b[0m 58 tests · 全部通过\r\n",
-            "     路径: crates/lovely-ui/src/app.rs:42:5\r\n",
-            "     文档: https://docs.rs/cpui/0.4.3\r\n",
-            "\x1b]133;D;0\x07",
-            "\x1b]133;A\x07\x1b[38;2;110;168;254mPS E:\\LovelyShell>\x1b[0m \x1b]133;B\x07",
-            "cargo clippy --all-targets\r\n",
-            "\x1b]633;E;cargo clippy --all-targets\x07\x1b]133;C\x07",
-            "2026-12-30T13:30:04Z ERROR 端口占用 127.0.0.1:8080\r\n",
-            "2026-12-30T13:30:04Z WARN  后台残留 (status=503)\r\n",
-            "\x1b]133;D;1\x07",
-            "\x1b]133;A\x07\x1b[38;2;110;168;254mPS E:\\LovelyShell>\x1b[0m \x1b]133;B\x07"
-        );
+        let left_stream = build_demo_powerline_stream(self.palette.is_dark);
         left_sess.feed_bytes(left_stream.as_bytes());
+        self.demo_primary_pane = Some(left_pid);
 
         let right_sess = TerminalSession::new_headless_with_options(
             right_pid,
@@ -3854,6 +3879,75 @@ fn cpui_shortcut_to_chord(sc: Shortcut) -> Option<KeyChord> {
         },
     };
     Some(KeyChord::new(mods, key))
+}
+
+fn build_demo_powerline_stream(is_dark: bool) -> String {
+    // Matches the exact dark/light Win11 TrueColor Powerline palettes emitted by `lovely-term`.
+    let (bg_path, fg_path, bg_git, fg_git, bg_dur, fg_dur, bg_err, fg_err) = if is_dark {
+        (
+            "49;72;115",
+            "241;245;255",
+            "86;65;122",
+            "245;238;255",
+            "138;96;36",
+            "255;247;230",
+            "158;59;74",
+            "255;241;243",
+        )
+    } else {
+        (
+            "220;232;252",
+            "27;58;107",
+            "232;223;251",
+            "72;40;120",
+            "252;236;201",
+            "110;68;9",
+            "250;220;224",
+            "140;29;44",
+        )
+    };
+    let (chev_ok, chev_err, green, cyan) = if is_dark {
+        ("93;211;158", "248;113;113", "115;201;145", "125;207;255")
+    } else {
+        ("21;128;61", "200;35;51", "21;128;61", "29;86;184")
+    };
+
+    let p1 = format!(
+        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m ~/LovelyShell \
+         \x1b[0;38;2;{bg_path};48;2;{bg_git}m\u{E0B0}\x1b[1;38;2;{fg_git};48;2;{bg_git}m \u{E0A0} main * \
+         \x1b[0m\x1b[38;2;{bg_git}m\u{E0B4}\x1b[0m \x1b[1;38;2;{chev_ok}m\u{276F}\x1b[0m "
+    );
+    let p2 = format!(
+        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m ~/LovelyShell \
+         \x1b[0;38;2;{bg_path};48;2;{bg_git}m\u{E0B0}\x1b[1;38;2;{fg_git};48;2;{bg_git}m \u{E0A0} main * \
+         \x1b[0;38;2;{bg_git};48;2;{bg_dur}m\u{E0B0}\x1b[1;38;2;{fg_dur};48;2;{bg_dur}m 1.4s \
+         \x1b[0m\x1b[38;2;{bg_dur}m\u{E0B4}\x1b[0m \x1b[1;38;2;{chev_ok}m\u{276F}\x1b[0m "
+    );
+    let p3 = format!(
+        "\x1b[38;2;{bg_path}m\u{E0B6}\x1b[1;38;2;{fg_path};48;2;{bg_path}m ~/LovelyShell \
+         \x1b[0;38;2;{bg_path};48;2;{bg_git}m\u{E0B0}\x1b[1;38;2;{fg_git};48;2;{bg_git}m \u{E0A0} main * \
+         \x1b[0;38;2;{bg_git};48;2;{bg_dur}m\u{E0B0}\x1b[1;38;2;{fg_dur};48;2;{bg_dur}m 1.8s \
+         \x1b[0;38;2;{bg_dur};48;2;{bg_err}m\u{E0B0}\x1b[1;38;2;{fg_err};48;2;{bg_err}m \u{2717} 1 \
+         \x1b[0m\x1b[38;2;{bg_err}m\u{E0B4}\x1b[0m \x1b[1;38;2;{chev_err}m\u{276F}\x1b[0m "
+    );
+
+    format!(
+        "\x1b]7;file://localhost/E:/LovelyShell\x07\
+         \x1b]133;A\x07{p1}\x1b]133;B\x07cargo test --workspace\r\n\
+         \x1b]633;E;cargo test --workspace\x07\x1b]133;C\x07\
+            \x1b[1;38;2;{green}mCompiling\x1b[0m lovely-ui v0.1.0\r\n\
+             \x1b[1;38;2;{green}mFinished\x1b[0m `test` profile in 1.42s\r\n\
+              \x1b[38;2;{cyan}mRunning\x1b[0m 75 tests · 全部通过\r\n\
+              路径: crates/lovely-ui/src/app.rs:42:5\r\n\
+              文档: https://docs.rs/cpui/0.4.3\r\n\
+         \x1b]133;D;0\x07\
+         \x1b]133;A\x07{p2}\x1b]133;B\x07cargo clippy --tests\r\n\
+         \x1b]633;E;cargo clippy --tests\x07\x1b]133;C\x07\
+         2026-12-30T13:30:04Z ERROR 端口占用 127.0.0.1:8080\r\n\
+         2026-12-30T13:30:04Z WARN  后台残留 (status=503)\r\n\
+         \x1b]133;D;1\x07\
+         \x1b]133;A\x07{p3}\x1b]133;B\x07"
+    )
 }
 
 fn demo_profiles() -> Vec<ShellProfile> {

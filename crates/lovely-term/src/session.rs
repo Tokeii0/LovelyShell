@@ -24,7 +24,7 @@ use alacritty_terminal::vte::ansi::{
 };
 use anyhow::Context;
 use lovely_config::{
-    CursorStyle as ConfigCursorStyle, LogHighlightRule, ShellProfile, ThemePalette,
+    CursorStyle as ConfigCursorStyle, LogHighlightRule, PromptConfig, ShellProfile, ThemePalette,
     theme_mist_dusk,
 };
 use parking_lot::{Mutex, RwLock};
@@ -34,7 +34,7 @@ use crate::highlight::LogHighlighter;
 use crate::input::{encode_focus, encode_paste};
 use crate::osc::{CommandRecord, CommandTracker, CommandTrackerUpdate, OscInterceptor, OscSegment};
 use crate::search::{SearchMatch, SearchState};
-use crate::shell_integration::prepare_launch;
+use crate::shell_integration::{LaunchSpec, prepare_launch, prepare_launch_with_prompt};
 use crate::snapshot::{
     CellStyleFlags, CursorKind, CursorSnapshot, GutterCommandMark, GutterCommandStatus, RenderCell,
     TermColor, TermModeFlags, TerminalSnapshot,
@@ -254,10 +254,57 @@ impl TerminalSession {
         Self::spawn_with_id(PaneId::new(), profile, cols, rows, options, wakeup_cb)
     }
 
+    /// Spawn a live Windows ConPTY shell session for `profile` with explicit prompt config.
+    pub fn spawn_with_prompt(
+        profile: &ShellProfile,
+        cols: u16,
+        rows: u16,
+        options: SessionOptions,
+        prompt: &PromptConfig,
+        wakeup_cb: TermWakeupCallback,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_with_id_and_prompt(
+            PaneId::new(),
+            profile,
+            cols,
+            rows,
+            options,
+            prompt,
+            wakeup_cb,
+        )
+    }
+
     /// Spawn a live Windows ConPTY shell session reusing a specific [`PaneId`].
     pub fn spawn_with_id(
         pane_id: PaneId,
         profile: &ShellProfile,
+        cols: u16,
+        rows: u16,
+        options: SessionOptions,
+        wakeup_cb: TermWakeupCallback,
+    ) -> anyhow::Result<Self> {
+        let launch = prepare_launch(profile);
+        Self::spawn_with_launch(pane_id, launch, cols, rows, options, wakeup_cb)
+    }
+
+    /// Spawn a live Windows ConPTY shell session reusing a specific [`PaneId`] and syncing
+    /// `prompt.env` + initial prompt env vars for `prompt` and `options.theme.is_dark`.
+    pub fn spawn_with_id_and_prompt(
+        pane_id: PaneId,
+        profile: &ShellProfile,
+        cols: u16,
+        rows: u16,
+        options: SessionOptions,
+        prompt: &PromptConfig,
+        wakeup_cb: TermWakeupCallback,
+    ) -> anyhow::Result<Self> {
+        let launch = prepare_launch_with_prompt(profile, prompt, options.theme.is_dark);
+        Self::spawn_with_launch(pane_id, launch, cols, rows, options, wakeup_cb)
+    }
+
+    fn spawn_with_launch(
+        pane_id: PaneId,
+        launch: LaunchSpec,
         cols: u16,
         rows: u16,
         options: SessionOptions,
@@ -271,7 +318,6 @@ impl TerminalSession {
             pixel_height: options.cell_pixel_height,
         };
 
-        let launch = prepare_launch(profile);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(pty_size)

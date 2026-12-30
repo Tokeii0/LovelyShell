@@ -5,7 +5,8 @@ use std::path::Path;
 use cpui::{Bitmap, FileDialog, IconName, Key, Rect, Sizing, Ui};
 use lovely_config::{
     AiProvider, AppConfig, BackdropMode, ColorRgba, CursorStyle, KeyAction, KeyChord,
-    KeybindingEntry, LogHighlightRule, ThemePalette, WallpaperFit, WallpaperScope, builtin_themes,
+    KeybindingEntry, LogHighlightRule, PromptStyle, ThemePalette, WallpaperFit, WallpaperScope,
+    builtin_themes,
 };
 use uuid::Uuid;
 
@@ -1056,6 +1057,59 @@ fn render_terminal_tab(ui: &mut Ui<'_>, state: &mut SettingsState, tokens: &UiTo
     {
         state.draft.terminal.scrollback_lines = lines;
         changed = true;
+    }
+
+    hairline_divider(ui, tokens);
+    section_title(ui, "命令行提示符", tokens);
+
+    let prompt_opts: Vec<(PromptStyle, &str)> = PromptStyle::ALL
+        .iter()
+        .map(|&s| (s, s.label()))
+        .collect();
+    if setting_row(ui, "提示符样式", tokens, |ui| {
+        choice_chips(
+            ui,
+            &prompt_opts,
+            &mut state.draft.terminal.prompt.style,
+            tokens,
+        )
+    }) {
+        changed = true;
+    }
+
+    if state.draft.terminal.prompt.style != PromptStyle::Off {
+        if toggle_row(
+            ui,
+            "显示 Git 分支",
+            &mut state.draft.terminal.prompt.show_git,
+            tokens,
+        ) {
+            changed = true;
+        }
+        if toggle_row(
+            ui,
+            "显示执行耗时",
+            &mut state.draft.terminal.prompt.show_duration,
+            tokens,
+        ) {
+            changed = true;
+        }
+        if toggle_row(
+            ui,
+            "显示退出码",
+            &mut state.draft.terminal.prompt.show_exit_code,
+            tokens,
+        ) {
+            changed = true;
+        }
+        if toggle_row(
+            ui,
+            "Nerd Font 图标",
+            &mut state.draft.terminal.prompt.nerd_icons,
+            tokens,
+        ) {
+            changed = true;
+        }
     }
 
     hairline_divider(ui, tokens);

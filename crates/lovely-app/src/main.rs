@@ -2,9 +2,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::panic::PanicHookInfo;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use cpui::{Locale, MotionEffect, Options};
@@ -20,6 +25,178 @@ use lovely_win::{
     run_com_handoff_entrypoint,
 };
 use tracing_subscriber::EnvFilter;
+
+static FATAL_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
+
+fn fallback_log_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let mut p = PathBuf::from(appdata);
+        p.push("LovelyShell");
+        p.push("logs");
+        p.push("lovelyshell.log");
+        return p;
+    }
+    std::env::temp_dir().join("lovelyshell.log")
+}
+
+fn resolve_log_path_best_effort() -> PathBuf {
+    let resolved = AppPaths::resolve().logs_dir().join("lovelyshell.log");
+    if resolved.as_os_str().is_empty() {
+        fallback_log_path()
+    } else {
+        resolved
+    }
+}
+
+/// Format current UTC timestamp as `YYYY-MM-DDTHH:MM:SSZ` without external crate dependencies.
+fn format_utc_timestamp(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn append_fatal_log(log_path: &Path, kind: &str, detail: &str) {
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts = format_utc_timestamp(SystemTime::now());
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(
+            file,
+            "[{ts}] [FATAL/{kind}] LovelyShell v{}: {detail}",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = file.flush();
+    }
+}
+
+fn error_dialog_suppressed() -> bool {
+    matches!(
+        std::env::var("LOVELYSHELL_NO_ERROR_DIALOG").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    )
+}
+
+#[cfg(windows)]
+fn show_native_error_dialog(title: &str, message: &str) {
+    if error_dialog_suppressed() {
+        return;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: isize,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+
+    let mut title_w: Vec<u16> = title
+        .chars()
+        .map(|c| if c == '\0' { ' ' } else { c })
+        .collect::<String>()
+        .encode_utf16()
+        .collect();
+    title_w.push(0);
+    let mut msg_w: Vec<u16> = message
+        .chars()
+        .map(|c| if c == '\0' { ' ' } else { c })
+        .collect::<String>()
+        .encode_utf16()
+        .collect();
+    msg_w.push(0);
+    unsafe {
+        MessageBoxW(
+            0,
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_native_error_dialog(title: &str, message: &str) {
+    if !error_dialog_suppressed() {
+        eprintln!("{title}\n{message}");
+    }
+}
+
+fn format_panic_summary(info: &PanicHookInfo<'_>) -> String {
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知内部错误".to_string()
+    };
+    let thread_name = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    match info.location() {
+        Some(loc) => format!(
+            "线程 {thread_name} 在 {}:{}:{} 触发异常：{payload}",
+            loc.file(),
+            loc.line(),
+            loc.column()
+        ),
+        None => format!("线程 {thread_name} 触发异常：{payload}"),
+    }
+}
+
+fn report_fatal_and_notify(kind: &str, title: &str, headline: &str, detail: &str, log_path: &Path) {
+    append_fatal_log(log_path, kind, detail);
+    if !FATAL_DIALOG_SHOWN.swap(true, Ordering::AcqRel) {
+        let dialog_text = format!(
+            "{headline}\n\n错误详情：{detail}\n\n日志文件：{}",
+            log_path.display()
+        );
+        show_native_error_dialog(title, &dialog_text);
+    }
+}
+
+fn install_panic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let summary = format_panic_summary(info);
+        let log_path = resolve_log_path_best_effort();
+        report_fatal_and_notify(
+            "PANIC",
+            "LovelyShell 发生异常",
+            "LovelyShell 运行时发生异常，无法继续运行。",
+            &summary,
+            &log_path,
+        );
+        prev_hook(info);
+    }));
+}
 
 fn init_logging(paths: &AppPaths) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -41,7 +218,28 @@ fn init_logging(paths: &AppPaths) {
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    install_panic_hook();
+
+    match run_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let detail = format!("{err:#}");
+            tracing::error!(error = %detail, "LovelyShell fatal startup/runtime error");
+            let log_path = resolve_log_path_best_effort();
+            report_fatal_and_notify(
+                "ERROR",
+                "LovelyShell 启动失败",
+                "LovelyShell 无法启动。",
+                &detail,
+                &log_path,
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_main() -> Result<()> {
     let paths = AppPaths::resolve();
     init_logging(&paths);
 
@@ -205,4 +403,35 @@ fn main() -> Result<()> {
 
     cpui::run(options, app).context("LovelyShell 主循环异常退出")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_timestamp_formats_known_epoch_dates_accurately() {
+        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        // 2024-02-29T12:34:56Z (leap day) = 1_709_210_096
+        let leap = UNIX_EPOCH + Duration::from_secs(1_709_210_096);
+        assert_eq!(format_utc_timestamp(leap), "2024-02-29T12:34:56Z");
+    }
+
+    #[test]
+    fn append_fatal_log_creates_parent_dirs_and_appends_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "lovelyshell-fatal-log-test-{}",
+            std::process::id()
+        ));
+        let log_path = dir.join("logs").join("lovelyshell.log");
+        let _ = fs::remove_dir_all(&dir);
+
+        append_fatal_log(&log_path, "ERROR", "测试致命启动错误");
+        let text = fs::read_to_string(&log_path).expect("read fatal log");
+        assert!(text.contains("[FATAL/ERROR]"));
+        assert!(text.contains("测试致命启动错误"));
+        assert!(text.contains(env!("CARGO_PKG_VERSION")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

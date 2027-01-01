@@ -15,6 +15,30 @@ pub const MIN_WINDOW_OPACITY: f32 = 0.70;
 /// Threshold above which `WS_EX_LAYERED` is cleared so DWM backdrops remain crisp.
 pub const OPAQUE_THRESHOLD: f32 = 0.999;
 
+/// Standard `DWMWA_USE_IMMERSIVE_DARK_MODE` attribute ID (Windows 10 2004 / Build 19041+ and Windows 11).
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE_ATTR: u32 = 20;
+
+/// Legacy `DWMWA_USE_IMMERSIVE_DARK_MODE` attribute ID (Windows 10 1809–1909 / Build 17763–18363).
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY_ATTR: u32 = 19;
+
+/// Ordered DWM dark title bar attribute IDs tried on Windows: modern `20` first, then legacy `19`.
+pub const DARK_MODE_DWM_ATTRIBUTES: [u32; 2] = [
+    DWMWA_USE_IMMERSIVE_DARK_MODE_ATTR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY_ATTR,
+];
+
+/// Try applying dark title bar attributes in preference order (`20` -> `19`), returning the
+/// first attribute ID whose `HRESULT` succeeded (`hr >= 0`), or `None` when unsupported
+/// (e.g. Windows 10 1507–1803).
+pub(crate) fn try_apply_dark_mode_attributes<F>(mut set_attr: F) -> Option<u32>
+where
+    F: FnMut(u32) -> i32,
+{
+    DARK_MODE_DWM_ATTRIBUTES
+        .into_iter()
+        .find(|&attr| set_attr(attr) >= 0)
+}
+
 /// Extract the native Win32 `HWND` from a CPUI [`cpui::Ui`] as `isize`.
 ///
 /// Returns `0` when running headless (e.g. `cpui-test`) or on non-Windows platforms.
@@ -108,8 +132,8 @@ fn apply_windows(hwnd_raw: isize, dark_mode: bool, backdrop: BackdropMode, opaci
 
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND, DwmFlush, DwmSetWindowAttribute,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmFlush,
+        DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
@@ -122,19 +146,25 @@ fn apply_windows(hwnd_raw: isize, dark_mode: bool, backdrop: BackdropMode, opaci
 
     let hwnd = hwnd_raw as HWND;
 
-    // 1. Immersive dark mode (DWMWA_USE_IMMERSIVE_DARK_MODE = 20)
+    // 1. Immersive dark mode: try Win10 2004+/Win11 attribute 20 first, then fall back to
+    //    Win10 1809–1909 attribute 19; silently ignore on older Win10 (1507–1803).
     let dark_val: i32 = i32::from(dark_mode);
-    // SAFETY: `hwnd` is a non-null window handle supplied by caller; `dark_val` is valid for call.
-    let hr = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            (&raw const dark_val).cast::<c_void>(),
-            size_of::<i32>() as u32,
-        )
-    };
-    if hr < 0 {
-        tracing::debug!(hr, dark_mode, "DWMWA_USE_IMMERSIVE_DARK_MODE unsupported");
+    let applied_dark_attr = try_apply_dark_mode_attributes(|attr| {
+        // SAFETY: `hwnd` is a non-null window handle supplied by caller; `dark_val` is valid for call.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                (&raw const dark_val).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            )
+        }
+    });
+    if applied_dark_attr.is_none() {
+        tracing::debug!(
+            dark_mode,
+            "DWMWA_USE_IMMERSIVE_DARK_MODE (20/19) unsupported"
+        );
     }
 
     // 2. Win11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33 -> DWMWCP_ROUND = 2)
@@ -278,9 +308,47 @@ mod tests {
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         };
         assert_eq!(DWMWA_USE_IMMERSIVE_DARK_MODE, 20);
+        assert_eq!(
+            DWMWA_USE_IMMERSIVE_DARK_MODE_ATTR,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32
+        );
+        assert_eq!(DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY_ATTR, 19);
+        assert_eq!(DARK_MODE_DWM_ATTRIBUTES, [20, 19]);
         assert_eq!(DWMWA_WINDOW_CORNER_PREFERENCE, 33);
         assert_eq!(DWMWCP_ROUND, 2);
         assert_eq!(DWMWA_SYSTEMBACKDROP_TYPE, 38);
+    }
+
+    #[test]
+    fn dark_mode_attribute_fallback_order_tries_20_then_19() {
+        const E_INVALIDARG: i32 = -2_147_024_809; // 0x80070057
+
+        // Win10 2004+ / Win11: attribute 20 succeeds immediately without touching 19.
+        let mut tried = Vec::new();
+        let applied = try_apply_dark_mode_attributes(|attr| {
+            tried.push(attr);
+            0
+        });
+        assert_eq!(applied, Some(20));
+        assert_eq!(tried, vec![20]);
+
+        // Win10 1809–1909: attribute 20 fails with E_INVALIDARG, falls back to 19.
+        let mut tried = Vec::new();
+        let applied = try_apply_dark_mode_attributes(|attr| {
+            tried.push(attr);
+            if attr == 19 { 0 } else { E_INVALIDARG }
+        });
+        assert_eq!(applied, Some(19));
+        assert_eq!(tried, vec![20, 19]);
+
+        // Win10 1507–1803: both 20 and 19 fail, returns None cleanly without error.
+        let mut tried = Vec::new();
+        let applied = try_apply_dark_mode_attributes(|attr| {
+            tried.push(attr);
+            E_INVALIDARG
+        });
+        assert_eq!(applied, None);
+        assert_eq!(tried, vec![20, 19]);
     }
 
     #[test]

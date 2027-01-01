@@ -1,5 +1,6 @@
-//! Embeds `assets/icon.ico` into `lovelyshell.exe` on Windows MSVC as standard Win32
-//! `RT_ICON` + `RT_GROUP_ICON` resources without relying on external `rc.exe` on `PATH`.
+//! Embeds `assets/icon.ico` (`RT_ICON` + `RT_GROUP_ICON`) and the Windows 10/11
+//! Application Manifest (`RT_MANIFEST`, ID 1) into `lovelyshell.exe` on Windows MSVC
+//! without relying on external `rc.exe` on `PATH`.
 
 use std::env;
 use std::fs;
@@ -7,12 +8,15 @@ use std::path::PathBuf;
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
+const RT_MANIFEST: u16 = 24;
 const LANG_EN_US: u16 = 0x0409;
 const RES_FLAG_ICON: u16 = 0x1010; // MOVEABLE | DISCARDABLE
 const RES_FLAG_GROUP_ICON: u16 = 0x1030; // MOVEABLE | PURE | DISCARDABLE
+const RES_FLAG_MANIFEST: u16 = 0x0030; // MOVEABLE | PURE
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
@@ -29,11 +33,13 @@ fn main() {
 
     let ico_bytes = fs::read(&ico_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", ico_path.display()));
-    let res_bytes = build_win32_icon_res(&ico_bytes)
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let manifest_xml = build_app_manifest_xml(&pkg_version);
+    let res_bytes = build_win32_res(&ico_bytes, manifest_xml.as_bytes())
         .unwrap_or_else(|e| panic!("invalid {}: {e}", ico_path.display()));
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let res_path = out_dir.join("lovelyshell_icon.res");
+    let res_path = out_dir.join("lovelyshell_resources.res");
     fs::write(&res_path, &res_bytes)
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", res_path.display()));
 
@@ -44,7 +50,81 @@ fn main() {
     }
 }
 
-fn build_win32_icon_res(ico: &[u8]) -> Result<Vec<u8>, String> {
+fn format_manifest_version_quad(semver: &str) -> String {
+    let clean = semver
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("0.1.0");
+    let mut parts: Vec<u16> = clean
+        .split('.')
+        .filter_map(|p| p.parse::<u16>().ok())
+        .take(4)
+        .collect();
+    while parts.len() < 4 {
+        parts.push(0);
+    }
+    if parts.iter().all(|&n| n == 0) {
+        return "0.1.0.0".into();
+    }
+    format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+}
+
+fn build_app_manifest_xml(pkg_version: &str) -> String {
+    let version_quad = format_manifest_version_quad(pkg_version);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity
+    version="{version_quad}"
+    processorArchitecture="*"
+    name="LovelyShell"
+    type="win32"
+  />
+  <description>LovelyShell</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and Windows 11 -->
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+      <!-- Windows 8.1 -->
+      <supportedOS Id="{{1f676c76-80e1-4239-95bb-83d0f6d0da78}}"/>
+      <!-- Windows 8 -->
+      <supportedOS Id="{{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#
+    )
+}
+
+fn build_win32_res(ico: &[u8], manifest_xml: &[u8]) -> Result<Vec<u8>, String> {
     if ico.len() < 6 {
         return Err("ICO header truncated".into());
     }
@@ -64,7 +144,7 @@ fn build_win32_icon_res(ico: &[u8]) -> Result<Vec<u8>, String> {
         return Err("ICO directory truncated".into());
     }
 
-    let mut out = Vec::with_capacity(ico.len() + 256);
+    let mut out = Vec::with_capacity(ico.len() + manifest_xml.len() + 512);
 
     // 1. Mandatory 32-byte empty 32-bit .RES signature record.
     write_res_record(&mut out, 0, 0, 0, 0, &[]);
@@ -109,6 +189,16 @@ fn build_win32_icon_res(ico: &[u8]) -> Result<Vec<u8>, String> {
         RES_FLAG_GROUP_ICON,
         LANG_EN_US,
         &group_dir,
+    );
+
+    // 4. Emit RT_MANIFEST with ID 1 (CREATEPROCESS_MANIFEST_RESOURCE_ID).
+    write_res_record(
+        &mut out,
+        RT_MANIFEST,
+        1,
+        RES_FLAG_MANIFEST,
+        LANG_EN_US,
+        manifest_xml,
     );
 
     Ok(out)

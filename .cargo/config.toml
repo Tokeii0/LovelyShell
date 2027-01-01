@@ -1,0 +1,5 @@
+# Statically link the MSVC C runtime (/MT) so released Windows x64 binaries have
+# zero external VCRUNTIME140.dll / VCRUNTIME140_1.dll / api-ms-win-crt-* imports
+# and launch cleanly on fresh, LTSC, and older Windows 10 installations.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

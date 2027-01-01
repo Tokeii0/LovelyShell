@@ -13,6 +13,8 @@ pub mod session;
 pub mod shell_integration;
 pub mod snapshot;
 pub mod split;
+#[cfg(windows)]
+pub mod win_pty;
 
 /// Crate identifier.
 pub const CRATE_NAME: &str = "lovely-term";
@@ -52,4 +54,9 @@ pub use snapshot::{
 pub use split::{
     ClosePaneResult, FocusDirection, LeafPersistInfo, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneId,
     RectF, SplitAxis, SplitLayout, SplitNode, SplitterHandle, SplitterPath,
+};
+#[cfg(windows)]
+pub use win_pty::{
+    ConPtySource, LEGACY_PIPE_FALLBACK_BANNER, build_unicode_env_block,
+    build_unicode_env_block_from, build_windows_command_line, detect_conpty_source,
 };

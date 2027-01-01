@@ -22,7 +22,10 @@ use lovely_term::{
     sync_prompt_env_file_in_dir, truncate_tail_utf8, unescape_osc633_e,
 };
 #[cfg(windows)]
-use lovely_term::AttachedConPtyHandles;
+use lovely_term::{
+    AttachedConPtyHandles, ConPtySource, LEGACY_PIPE_FALLBACK_BANNER,
+    build_unicode_env_block_from, build_windows_command_line, detect_conpty_source,
+};
 use uuid::Uuid;
 
 #[test]
@@ -2023,4 +2026,174 @@ fn attached_conpty_peek_named_pipe_coalesces_burst_writes() {
 
     drop(term_out_write);
     session.kill_and_wait();
+}
+
+#[cfg(windows)]
+#[test]
+fn win_pty_dynamic_conpty_probe_cmdline_and_unicode_env_block() {
+    use std::ffi::OsString;
+
+    // 1. Dynamic ConPTY probe must never panic and detects kernel32/sideloaded DLL on Win10 1809+/11.
+    let source = detect_conpty_source();
+    assert!(
+        matches!(source, Some(ConPtySource::Kernel32 | ConPtySource::SideloadedDll)),
+        "expected ConPTY source on Win10 1809+/Win11, got {source:?}"
+    );
+
+    // 2. MSVC CommandLineToArgvW quoting & backslash escaping.
+    let args = vec![
+        "-NoExit".to_string(),
+        "".to_string(),
+        r"C:\foo bar\".to_string(),
+        r#"echo "a\"b" c"#.to_string(),
+    ];
+    let cmd_u16 = build_windows_command_line(r"C:\Program Files\PowerShell\7\pwsh.exe", &args);
+    assert_eq!(cmd_u16.last().copied(), Some(0));
+    let cmd_str = String::from_utf16(&cmd_u16[..cmd_u16.len() - 1]).expect("valid utf-16");
+    assert_eq!(
+        cmd_str,
+        r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoExit "" "C:\foo bar\\" "echo \"a\\\"b\" c""#
+    );
+
+    // 3. CREATE_UNICODE_ENVIRONMENT block: Windows case-insensitive override, UTF-16 sorting,
+    //    Chinese values, and double-NUL termination.
+    let base = vec![
+        (OsString::from("Path"), OsString::from(r"C:\Windows\System32")),
+        (OsString::from("Prompt"), OsString::from("$P$G")),
+        (OsString::from("z_keep"), OsString::from("ok")),
+    ];
+    let mut overrides = BTreeMap::new();
+    overrides.insert("PATH".to_string(), r"C:\Custom;C:\Windows\System32".to_string());
+    overrides.insert("ALPHA".to_string(), "中文测试".to_string());
+    overrides.insert("TERM".to_string(), "xterm-256color".to_string());
+
+    let block = build_unicode_env_block_from(&base, &overrides);
+    assert!(block.ends_with(&[0, 0]), "env block must end with double NUL");
+    let entries: Vec<String> = block[..block.len() - 2]
+        .split(|&u| u == 0)
+        .map(|slice| String::from_utf16(slice).expect("valid utf-16 env entry"))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            "ALPHA=中文测试",
+            r"PATH=C:\Custom;C:\Windows\System32",
+            "Prompt=$P$G",
+            "TERM=xterm-256color",
+            "z_keep=ok",
+        ]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn win_pty_legacy_pipe_fallback_runs_cmd_echo_and_exits_cleanly() {
+    use std::sync::Mutex;
+
+    // Part A: One-shot `cmd.exe /C echo HELLO_WIN10_PIPE` verifies banner, stdout capture,
+    //         LF->CRLF normalization, exit code 0, and clean EOF without ConPTY.
+    let exited_ev: Arc<Mutex<Option<Option<u32>>>> = Arc::new(Mutex::new(None));
+    let exited_cb = Arc::clone(&exited_ev);
+
+    let oneshot = ShellProfile {
+        id: "cmd-legacy-oneshot".into(),
+        name: "CMD Legacy".into(),
+        shell_kind: ShellKind::Cmd,
+        program: r"C:\Windows\System32\cmd.exe".into(),
+        args: vec!["/C".into(), "echo".into(), "HELLO_WIN10_PIPE".into()],
+        working_dir: Some(env!("CARGO_MANIFEST_DIR").to_string()),
+        env: BTreeMap::new(),
+        shell_integration: false,
+        icon: "prompt".into(),
+        wsl_distro: None,
+        auto_discovered: false,
+    };
+
+    let session = TerminalSession::spawn_legacy_pipe(
+        &oneshot,
+        120,
+        24,
+        SessionOptions::default(),
+        Arc::new(move |ev| {
+            if let TermWakeupEvent::Exited { exit_code, .. } = ev {
+                *exited_cb.lock().expect("lock") = Some(exit_code);
+            }
+        }),
+    )
+    .expect("spawn_legacy_pipe cmd.exe /C echo");
+
+    assert!(session.is_legacy_pipe_fallback());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !session.is_exited() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let snap = session.snapshot();
+    let full_text: String = (0..snap.rows)
+        .map(|r| snap.line_text(r))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        full_text.contains("[兼容模式]") && full_text.contains("10 1809"),
+        "expected Simplified Chinese compatibility banner; got:\n{full_text}"
+    );
+    assert!(
+        LEGACY_PIPE_FALLBACK_BANNER.contains("conpty.dll"),
+        "banner should mention optional conpty.dll upgrade path"
+    );
+    assert!(
+        full_text.contains("HELLO_WIN10_PIPE"),
+        "expected HELLO_WIN10_PIPE in legacy pipe output; got:\n{full_text}"
+    );
+    assert!(session.is_exited(), "expected cmd /C process to exit cleanly");
+    assert_eq!(session.exit_code(), Some(0));
+    assert_eq!(*exited_ev.lock().expect("lock"), Some(Some(0)));
+
+    let t0 = Instant::now();
+    session.kill_and_wait();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Part B: Interactive `cmd.exe /Q` over legacy pipes: `\r` translates to `\r\n`,
+    //         echoes output, and tears down cleanly without hanging.
+    let interactive = ShellProfile {
+        id: "cmd-legacy-interactive".into(),
+        args: vec!["/Q".into()],
+        ..oneshot
+    };
+    let session2 = TerminalSession::spawn_legacy_pipe(
+        &interactive,
+        100,
+        24,
+        SessionOptions::default(),
+        Arc::new(|_| {}),
+    )
+    .expect("spawn_legacy_pipe interactive cmd.exe");
+    assert!(session2.is_legacy_pipe_fallback());
+
+    session2.write_bytes(b"echo INTERACTIVE_PIPE_OK\r");
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut saw_interactive = false;
+    while Instant::now() < deadline2 {
+        let snap2 = session2.snapshot();
+        if (0..snap2.rows).any(|r| snap2.line_text(r).contains("INTERACTIVE_PIPE_OK")) {
+            saw_interactive = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_interactive, "expected INTERACTIVE_PIPE_OK via legacy pipe stdin/stdout");
+
+    // Verify `resize()` is a safe no-op on the pipe backend and teardown finishes quickly.
+    session2.resize(110, 28);
+    assert_eq!(session2.snapshot().cols, 110);
+    assert_eq!(session2.snapshot().rows, 28);
+
+    let t1 = Instant::now();
+    session2.kill_and_wait();
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "legacy pipe teardown took too long: {:?}",
+        t1.elapsed()
+    );
 }

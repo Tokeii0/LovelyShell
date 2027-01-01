@@ -12,6 +12,7 @@
 pub mod context_menu;
 pub mod default_terminal;
 pub mod desktop;
+pub mod dialog;
 pub mod discovery;
 pub mod dwm;
 pub mod error;
@@ -54,12 +55,14 @@ pub use desktop::{
     generate_tray_icon_rgba, is_current_process_elevated, parse_quake_hotkey,
     toggle_window_visibility,
 };
+pub use dialog::{NO_ERROR_DIALOG_ENV, is_error_dialog_suppressed, show_fatal_error_dialog};
 pub use discovery::{
     discover_shells, parse_ssh_config, parse_ssh_config_str, parse_wsl_distro_list,
 };
 pub use dwm::{
-    MIN_WINDOW_OPACITY, OPAQUE_THRESHOLD, apply_window_appearance, dwm_backdrop_value,
-    extract_hwnd, opacity_to_alpha,
+    DARK_MODE_DWM_ATTRIBUTES, DWMWA_USE_IMMERSIVE_DARK_MODE_ATTR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY_ATTR, MIN_WINDOW_OPACITY, OPAQUE_THRESHOLD,
+    apply_window_appearance, dwm_backdrop_value, extract_hwnd, opacity_to_alpha,
 };
 pub use error::{Result, WinError};
 pub use notify::{

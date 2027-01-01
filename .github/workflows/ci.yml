@@ -36,3 +36,128 @@ jobs:
 
       - name: Build Release Binary
         run: cargo build --release --bin lovelyshell
+
+      - name: Verify Static CRT Imports and Embedded Manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Collections.Generic;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Text;
+
+          public static class PeCiGate {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern bool FreeLibrary(IntPtr hModule);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+              [DllImport("kernel32.dll")]
+              private static extern IntPtr LockResource(IntPtr hResData);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+
+              public static List<string> GetImportedDlls(string path) {
+                  byte[] b = File.ReadAllBytes(path);
+                  int pe = BitConverter.ToInt32(b, 0x3C);
+                  ushort numSec = BitConverter.ToUInt16(b, pe + 6);
+                  ushort optSize = BitConverter.ToUInt16(b, pe + 20);
+                  int opt = pe + 24;
+                  if (BitConverter.ToUInt16(b, opt) != 0x020B) throw new Exception("Expected PE32+ binary");
+                  int ddBase = opt + 112;
+                  uint impRva = BitConverter.ToUInt32(b, ddBase + 8);
+                  uint delayRva = BitConverter.ToUInt32(b, ddBase + 13 * 8);
+                  int secBase = opt + optSize;
+
+                  Func<uint, int> rvaToOff = (uint rva) => {
+                      for (int i = 0; i < numSec; i++) {
+                          int s = secBase + i * 40;
+                          uint vSize = BitConverter.ToUInt32(b, s + 8);
+                          uint vAddr = BitConverter.ToUInt32(b, s + 12);
+                          uint rSize = BitConverter.ToUInt32(b, s + 16);
+                          uint rPtr = BitConverter.ToUInt32(b, s + 20);
+                          uint span = Math.Max(vSize, rSize);
+                          if (rva >= vAddr && rva < vAddr + span) {
+                              return (int)(rPtr + (rva - vAddr));
+                          }
+                      }
+                      return -1;
+                  };
+
+                  Func<int, string> readCString = (int off) => {
+                      int end = off;
+                      while (end < b.Length && b[end] != 0) end++;
+                      return Encoding.ASCII.GetString(b, off, end - off);
+                  };
+
+                  var dlls = new List<string>();
+                  if (impRva != 0) {
+                      int off = rvaToOff(impRva);
+                      while (off >= 0 && off + 20 <= b.Length) {
+                          uint oft = BitConverter.ToUInt32(b, off);
+                          uint nameRva = BitConverter.ToUInt32(b, off + 12);
+                          uint ft = BitConverter.ToUInt32(b, off + 16);
+                          if (oft == 0 && nameRva == 0 && ft == 0) break;
+                          int noff = rvaToOff(nameRva);
+                          if (noff >= 0) dlls.Add(readCString(noff));
+                          off += 20;
+                      }
+                  }
+                  if (delayRva != 0) {
+                      int off = rvaToOff(delayRva);
+                      while (off >= 0 && off + 32 <= b.Length) {
+                          uint attrs = BitConverter.ToUInt32(b, off);
+                          uint nameRva = BitConverter.ToUInt32(b, off + 4);
+                          if (attrs == 0 && nameRva == 0) break;
+                          int noff = rvaToOff(nameRva);
+                          if (noff >= 0) dlls.Add("DELAY:" + readCString(noff));
+                          off += 32;
+                      }
+                  }
+                  return dlls;
+              }
+
+              public static string ReadManifest(string path) {
+                  IntPtr h = LoadLibraryExW(path, IntPtr.Zero, 0x00000002);
+                  if (h == IntPtr.Zero) throw new Exception("LoadLibraryExW failed: " + Marshal.GetLastWin32Error());
+                  try {
+                      IntPtr hr = FindResourceW(h, new IntPtr(1), new IntPtr(24));
+                      if (hr == IntPtr.Zero) return null;
+                      uint sz = SizeofResource(h, hr);
+                      IntPtr hg = LoadResource(h, hr);
+                      IntPtr ptr = LockResource(hg);
+                      byte[] data = new byte[sz];
+                      Marshal.Copy(ptr, data, 0, (int)sz);
+                      return Encoding.UTF8.GetString(data);
+                  } finally {
+                      FreeLibrary(h);
+                  }
+              }
+          }
+          "@
+
+          $rawExe = (Resolve-Path "target\release\lovelyshell.exe").Path
+          $dlls = [PeCiGate]::GetImportedDlls($rawExe)
+          Write-Host "PE imported DLLs ($($dlls.Count)): $($dlls -join ', ')"
+          $forbidden = @($dlls | Where-Object { $_ -match '^(DELAY:)?(vcruntime140|api-ms-win-crt|ucrtbase)' })
+          if ($forbidden.Count -gt 0) {
+            throw "Forbidden dynamic CRT import(s) found in release binary: $($forbidden -join ', ')"
+          }
+
+          $manifest = [PeCiGate]::ReadManifest($rawExe)
+          if ([string]::IsNullOrWhiteSpace($manifest)) {
+            throw "Missing embedded RT_MANIFEST (ResType=24, ID=1) in release binary"
+          }
+          [void]([xml]$manifest)
+          if (-not $manifest.Contains("{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}")) {
+            throw "Embedded RT_MANIFEST is missing Windows 10/11 supportedOS GUID"
+          }
+          if (-not $manifest.Contains("PerMonitorV2")) {
+            throw "Embedded RT_MANIFEST is missing PerMonitorV2 dpiAwareness"
+          }
+          Write-Host "Static CRT and RT_MANIFEST checks passed ($($manifest.Length) bytes)."

@@ -28,6 +28,7 @@ use lovely_config::{
     theme_mist_dusk,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
+#[cfg(not(windows))]
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::highlight::LogHighlighter;
@@ -327,9 +328,19 @@ impl WriterShutdownSignal {
 }
 
 enum LivePtyBackend {
+    #[cfg(not(windows))]
     PortablePty {
         master: Option<Box<dyn MasterPty + Send>>,
         killer: Box<dyn ChildKiller + Send + Sync>,
+    },
+    #[cfg(windows)]
+    NativeConPty {
+        conpty: Option<crate::win_pty::OwnedHpcon>,
+        child_proc: Option<Arc<std::os::windows::io::OwnedHandle>>,
+    },
+    #[cfg(windows)]
+    LegacyPipe {
+        child_proc: Option<Arc<std::os::windows::io::OwnedHandle>>,
     },
     #[cfg(windows)]
     AttachedConPty {
@@ -342,7 +353,10 @@ enum LivePtyBackend {
 
 impl LivePtyBackend {
     fn resize(&mut self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
+        #[cfg(windows)]
+        let _ = (cell_width, cell_height);
         match self {
+            #[cfg(not(windows))]
             Self::PortablePty { master, .. } => {
                 if let Some(master) = master {
                     let _ = master.resize(PtySize {
@@ -352,6 +366,18 @@ impl LivePtyBackend {
                         pixel_height: cell_height,
                     });
                 }
+            }
+            #[cfg(windows)]
+            Self::NativeConPty { conpty, .. } => {
+                if let Some(hpc) = conpty
+                    && let Err(err) = hpc.resize(cols, rows)
+                {
+                    tracing::debug!(error = %err, cols, rows, "failed to resize native ConPTY");
+                }
+            }
+            #[cfg(windows)]
+            Self::LegacyPipe { .. } => {
+                // Anonymous pipes have no pseudo-console viewport; `Term` grid already resized.
             }
             #[cfg(windows)]
             Self::AttachedConPty { signal_write, .. } => {
@@ -371,7 +397,10 @@ impl LivePtyBackend {
 }
 
 enum PtyExitMonitor {
+    #[cfg(not(windows))]
     PortablePty(Box<dyn portable_pty::Child + Send + Sync>),
+    #[cfg(windows)]
+    ProcessHandle(Arc<std::os::windows::io::OwnedHandle>),
     #[cfg(windows)]
     AttachedConPty {
         server_proc: Option<Arc<std::os::windows::io::OwnedHandle>>,
@@ -382,12 +411,18 @@ enum PtyExitMonitor {
 impl PtyExitMonitor {
     fn collect_exit_code(&mut self) -> Option<u32> {
         match self {
+            #[cfg(not(windows))]
             Self::PortablePty(child) => child
                 .try_wait()
                 .ok()
                 .flatten()
                 .or_else(|| child.wait().ok())
                 .map(|st| st.exit_code()),
+            #[cfg(windows)]
+            Self::ProcessHandle(proc_handle) => {
+                poll_process_exit_code(proc_handle)
+                    .or_else(|| wait_process_exit_code(proc_handle, 250))
+            }
             #[cfg(windows)]
             Self::AttachedConPty {
                 server_proc,
@@ -420,7 +455,8 @@ struct LivePty {
     writer_join: Option<JoinHandle<()>>,
 }
 
-/// Complete terminal session handle (supports both live Windows ConPTY and headless test mode).
+/// Complete terminal session handle (supports live Windows ConPTY, Win10 < 1809 legacy pipe
+/// fallback, attached Default Terminal ConPTY handoffs, and headless test mode).
 pub struct TerminalSession {
     pane_id: PaneId,
     inner: Arc<Mutex<SessionInner>>,
@@ -431,6 +467,8 @@ pub struct TerminalSession {
     revision: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<u32>>>,
+    /// True when running via Win10 < 1809 anonymous-pipe fallback (no ConPTY).
+    legacy_pipe_fallback: bool,
     /// Captured written bytes when created in headless mode (useful for unit tests).
     headless_written: Arc<Mutex<Vec<u8>>>,
 }
@@ -581,10 +619,114 @@ impl TerminalSession {
             Box::new(term_in_write),
             backend,
             exit_monitor,
+            false,
             wakeup_cb,
         ))
     }
 
+    /// Explicitly spawn `profile` using the Windows 10 < 1809 anonymous-pipe fallback backend
+    /// (bypassing ConPTY even when available; emits the compatibility banner on row 0).
+    #[cfg(windows)]
+    pub fn spawn_legacy_pipe(
+        profile: &ShellProfile,
+        cols: u16,
+        rows: u16,
+        options: SessionOptions,
+        wakeup_cb: TermWakeupCallback,
+    ) -> anyhow::Result<Self> {
+        let launch = prepare_launch(profile);
+        let dims = TermDims::new(cols, rows);
+        let crate::win_pty::SpawnedWinPty::LegacyPipe {
+            child_proc,
+            term_in_write,
+            term_out_read,
+        } = crate::win_pty::spawn_legacy_pipe(&launch)?
+        else {
+            unreachable!("spawn_legacy_pipe always returns LegacyPipe");
+        };
+        let proc_arc = Arc::new(child_proc);
+        Ok(Self::from_live_parts(
+            PaneId::new(),
+            dims,
+            options,
+            None,
+            launch.cwd,
+            PtyReadSource::PeekablePipe(term_out_read),
+            Box::new(term_in_write),
+            LivePtyBackend::LegacyPipe {
+                child_proc: Some(Arc::clone(&proc_arc)),
+            },
+            PtyExitMonitor::ProcessHandle(proc_arc),
+            true,
+            wakeup_cb,
+        ))
+    }
+
+    #[cfg(windows)]
+    fn spawn_with_launch(
+        pane_id: PaneId,
+        launch: LaunchSpec,
+        cols: u16,
+        rows: u16,
+        options: SessionOptions,
+        wakeup_cb: TermWakeupCallback,
+    ) -> anyhow::Result<Self> {
+        let dims = TermDims::new(cols, rows);
+        match crate::win_pty::spawn_win_shell(
+            &launch,
+            dims.columns as u16,
+            dims.screen_lines as u16,
+        )? {
+            crate::win_pty::SpawnedWinPty::NativeConPty {
+                conpty,
+                child_proc,
+                term_in_write,
+                term_out_read,
+            } => {
+                let proc_arc = Arc::new(child_proc);
+                Ok(Self::from_live_parts(
+                    pane_id,
+                    dims,
+                    options,
+                    None,
+                    launch.cwd,
+                    PtyReadSource::PeekablePipe(term_out_read),
+                    Box::new(term_in_write),
+                    LivePtyBackend::NativeConPty {
+                        conpty: Some(conpty),
+                        child_proc: Some(Arc::clone(&proc_arc)),
+                    },
+                    PtyExitMonitor::ProcessHandle(proc_arc),
+                    false,
+                    wakeup_cb,
+                ))
+            }
+            crate::win_pty::SpawnedWinPty::LegacyPipe {
+                child_proc,
+                term_in_write,
+                term_out_read,
+            } => {
+                let proc_arc = Arc::new(child_proc);
+                Ok(Self::from_live_parts(
+                    pane_id,
+                    dims,
+                    options,
+                    None,
+                    launch.cwd,
+                    PtyReadSource::PeekablePipe(term_out_read),
+                    Box::new(term_in_write),
+                    LivePtyBackend::LegacyPipe {
+                        child_proc: Some(Arc::clone(&proc_arc)),
+                    },
+                    PtyExitMonitor::ProcessHandle(proc_arc),
+                    true,
+                    wakeup_cb,
+                ))
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
     fn spawn_with_launch(
         pane_id: PaneId,
         launch: LaunchSpec,
@@ -602,9 +744,7 @@ impl TerminalSession {
         };
 
         let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(pty_size)
-            .context("openpty failed on Windows ConPTY")?;
+        let pair = pty_system.openpty(pty_size).context("openpty failed")?;
 
         let mut cmd = CommandBuilder::new(&launch.program);
         cmd.args(&launch.args);
@@ -620,8 +760,6 @@ impl TerminalSession {
             .spawn_command(cmd)
             .with_context(|| format!("failed to spawn shell `{}`", launch.program))?;
         let killer = child.clone_killer();
-
-        // CRITICAL on Windows ConPTY: drop slave immediately so `Inner` drops cleanly with master!
         drop(pair.slave);
 
         let reader = pair
@@ -649,6 +787,7 @@ impl TerminalSession {
             writer,
             backend,
             exit_monitor,
+            false,
             wakeup_cb,
         ))
     }
@@ -664,6 +803,7 @@ impl TerminalSession {
         writer: Box<dyn Write + Send>,
         backend: LivePtyBackend,
         exit_monitor: PtyExitMonitor,
+        legacy_pipe_fallback: bool,
         wakeup_cb: TermWakeupCallback,
     ) -> Self {
         let (writer_tx, writer_rx) = mpsc::channel::<WriterMsg>();
@@ -715,6 +855,19 @@ impl TerminalSession {
         let exited = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
 
+        // Emit the compatibility notice BEFORE starting the reader thread so it always renders
+        // cleanly at row 0 ahead of the child shell's initial output.
+        #[cfg(windows)]
+        if legacy_pipe_fallback {
+            let _ = process_pty_chunk(
+                pane_id,
+                crate::win_pty::LEGACY_PIPE_FALLBACK_BANNER.as_bytes(),
+                &inner,
+                &meta,
+                &revision,
+            );
+        }
+
         let reader_inner = Arc::clone(&inner);
         let reader_meta = meta.clone();
         let reader_rev = Arc::clone(&revision);
@@ -729,6 +882,7 @@ impl TerminalSession {
                     pane_id,
                     reader,
                     exit_monitor,
+                    legacy_pipe_fallback,
                     reader_inner,
                     reader_meta,
                     reader_rev,
@@ -755,6 +909,7 @@ impl TerminalSession {
             revision,
             exited,
             exit_code,
+            legacy_pipe_fallback,
             headless_written: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -820,6 +975,7 @@ impl TerminalSession {
             revision: Arc::new(AtomicU64::new(1)),
             exited: Arc::new(AtomicBool::new(false)),
             exit_code: Arc::new(Mutex::new(None)),
+            legacy_pipe_fallback: false,
             headless_written,
         }
     }
@@ -837,6 +993,13 @@ impl TerminalSession {
     #[inline]
     pub fn is_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when this session fell back to standard Windows anonymous pipes because
+    /// ConPTY is unavailable (Windows 10 < 1809 without sideloaded `conpty.dll`).
+    #[inline]
+    pub fn is_legacy_pipe_fallback(&self) -> bool {
+        self.legacy_pipe_fallback
     }
 
     pub fn exit_code(&self) -> Option<u32> {
@@ -912,7 +1075,15 @@ impl TerminalSession {
             return;
         }
         if let Some(ref tx) = self.writer_tx {
-            let _ = tx.send(WriterMsg::Bytes(bytes.to_vec()));
+            #[cfg(windows)]
+            let payload = if self.legacy_pipe_fallback {
+                crate::win_pty::translate_legacy_pipe_input(bytes)
+            } else {
+                bytes.to_vec()
+            };
+            #[cfg(not(windows))]
+            let payload = bytes.to_vec();
+            let _ = tx.send(WriterMsg::Bytes(payload));
         } else {
             self.headless_written.lock().extend_from_slice(bytes);
         }
@@ -1497,11 +1668,31 @@ fn teardown_live_pty(mut live: LivePty, join_threads: bool) {
         .wait_closed_timeout(Duration::from_millis(50));
 
     match &mut live.backend {
+        #[cfg(not(windows))]
         LivePtyBackend::PortablePty { master, killer } => {
-            // Ignore inverted error return from `portable-pty 0.9.0`'s `WinChildKiller::kill()`.
             let _ = killer.kill();
-            // Drop `ConPtyMasterPty` -> `ClosePseudoConsole` while reader thread is STILL running!
             drop(master.take());
+        }
+        #[cfg(windows)]
+        LivePtyBackend::NativeConPty { conpty, child_proc } => {
+            // Terminate still-running child first so `ClosePseudoConsole` returns promptly,
+            // then drop `OwnedHpcon` (`ClosePseudoConsole`) WHILE reader drains `term_out_read`!
+            if let Some(child) = child_proc.as_ref() {
+                terminate_process_if_running(child, 1);
+            }
+            drop(conpty.take());
+            drop(child_proc.take());
+        }
+        #[cfg(windows)]
+        LivePtyBackend::LegacyPipe { child_proc } => {
+            // `term_in_write` was closed above; give child a brief grace period to exit on stdin
+            // EOF before terminating so `reader_join` sees stdout/stderr EOF cleanly.
+            if let Some(child) = child_proc.as_ref()
+                && !wait_process_exited(child, 200)
+            {
+                terminate_process_if_running(child, 1);
+            }
+            drop(child_proc.take());
         }
         #[cfg(windows)]
         LivePtyBackend::AttachedConPty {
@@ -1567,6 +1758,7 @@ fn run_pty_writer(
 }
 
 enum PtyReadSource {
+    #[cfg(not(windows))]
     Blocking(Box<dyn Read + Send>),
     #[cfg(windows)]
     PeekablePipe(std::fs::File),
@@ -1577,6 +1769,7 @@ fn run_pty_reader(
     pane_id: PaneId,
     source: PtyReadSource,
     mut exit_monitor: PtyExitMonitor,
+    normalize_lf: bool,
     inner: Arc<Mutex<SessionInner>>,
     meta: SessionSharedMeta,
     revision: Arc<AtomicU64>,
@@ -1589,6 +1782,8 @@ fn run_pty_reader(
         PtyReadSource::PeekablePipe(mut file) => {
             let mut batch = Vec::with_capacity(PTY_COALESCE_MAX_BYTES);
             let mut scratch = vec![0u8; PTY_READ_CHUNK_BYTES];
+            let mut norm_buf = Vec::new();
+            let mut prev_was_cr = false;
             loop {
                 batch.clear();
                 let first_n = match file.read(&mut scratch) {
@@ -1627,13 +1822,21 @@ fn run_pty_reader(
                     }
                 }
 
-                let events = process_pty_chunk(pane_id, &batch, &inner, &meta, &revision);
+                let chunk: &[u8] = if normalize_lf {
+                    crate::win_pty::normalize_lf_to_crlf(&batch, &mut prev_was_cr, &mut norm_buf);
+                    &norm_buf
+                } else {
+                    &batch
+                };
+                let events = process_pty_chunk(pane_id, chunk, &inner, &meta, &revision);
                 for ev in events {
                     wakeup_cb(ev);
                 }
             }
         }
+        #[cfg(not(windows))]
         PtyReadSource::Blocking(mut reader) => {
+            let _ = normalize_lf;
             let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
             let pump_join = thread::Builder::new()
                 .name(format!("lovely-pty-pump-{}", &pane_id.0.to_string()[..8]))

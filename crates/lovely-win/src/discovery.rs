@@ -2,13 +2,22 @@
 //! Git Bash, NuShell) and `~/.ssh/config` host parser.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use lovely_config::{ShellKind, ShellProfile, SshHostEntry};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Maximum time allowed for `wsl.exe -l -q` during startup discovery so broken or
+/// uninitialized WSL stubs on older Windows 10 (1803/1809) never hang the main thread.
+const WSL_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1_500);
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const STDOUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// Auto-discover installed Windows shells with stable deterministic profile IDs.
 ///
@@ -168,6 +177,75 @@ fn find_wsl_exe() -> Option<PathBuf> {
     find_in_path("wsl.exe")
 }
 
+/// Spawn `cmd` with piped stdout and bounded wall-clock `timeout`.
+///
+/// - Uses `Stdio::null()` for stdin/stderr and drains stdout on a background reader thread so the
+///   child can never deadlock on a full pipe buffer.
+/// - If `cmd` does not exit before `timeout`, kills and waits on the child process and returns
+///   `None` without blocking startup.
+fn run_command_stdout_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::debug!(%err, "failed to spawn discovery probe command");
+            return None;
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::thread::Builder::new()
+            .name("lovely-probe-stdout".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+    } else {
+        let _ = tx.send(Vec::new());
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    tracing::debug!(
+                        code = ?status.code(),
+                        "discovery probe command returned non-zero"
+                    );
+                    return None;
+                }
+                return Some(rx.recv_timeout(STDOUT_DRAIN_GRACE).unwrap_or_default());
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    tracing::debug!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        "discovery probe command timed out; killing child process"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(CHILD_POLL_INTERVAL));
+            }
+            Err(err) => {
+                tracing::debug!(%err, "failed waiting on discovery probe command");
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn discover_wsl_profiles() -> Vec<ShellProfile> {
     let Some(wsl_exe) = find_wsl_exe() else {
         return Vec::new();
@@ -181,16 +259,8 @@ fn discover_wsl_profiles() -> Vec<ShellProfile> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = match cmd.output() {
-        Ok(out) if out.status.success() => out.stdout,
-        Ok(out) => {
-            tracing::debug!(code = ?out.status.code(), "wsl.exe -l -q returned non-zero");
-            return Vec::new();
-        }
-        Err(err) => {
-            tracing::debug!(%err, "failed to invoke wsl.exe");
-            return Vec::new();
-        }
+    let Some(output) = run_command_stdout_with_timeout(&mut cmd, WSL_DISCOVERY_TIMEOUT) else {
+        return Vec::new();
     };
 
     let distros = parse_wsl_distro_list(&output);
@@ -768,5 +838,42 @@ Host prod-01
         assert_eq!(hosts[1].id, "ssh-config-prod-1-2");
         assert_eq!(hosts[2].id, "ssh-config-item");
         assert_eq!(hosts[3].id, "ssh-config-item-2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_command_timeout_kills_slow_child_and_captures_fast_output() {
+        use std::os::windows::process::CommandExt;
+
+        // 1. Fast successful command returns captured stdout cleanly.
+        let mut fast = Command::new(system_root().join(r"System32\cmd.exe"));
+        fast.args(["/C", "echo", "LOVELY_PROBE_OK"])
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = run_command_stdout_with_timeout(&mut fast, Duration::from_secs(3))
+            .expect("fast probe command should succeed");
+        assert!(
+            String::from_utf8_lossy(&out).contains("LOVELY_PROBE_OK"),
+            "unexpected probe output: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+
+        // 2. Non-zero exit code returns None cleanly.
+        let mut fail = Command::new(system_root().join(r"System32\cmd.exe"));
+        fail.args(["/C", "exit", "1"])
+            .creation_flags(CREATE_NO_WINDOW);
+        assert!(run_command_stdout_with_timeout(&mut fail, Duration::from_secs(3)).is_none());
+
+        // 3. Slow child (`ping -n 30 127.0.0.1`) is terminated promptly when timeout expires.
+        let mut slow = Command::new(system_root().join(r"System32\ping.exe"));
+        slow.args(["-n", "30", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW);
+        let started = Instant::now();
+        let res = run_command_stdout_with_timeout(&mut slow, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        assert!(res.is_none(), "slow probe command must time out and return None");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "slow probe command was not killed promptly (elapsed={elapsed:?})"
+        );
     }
 }

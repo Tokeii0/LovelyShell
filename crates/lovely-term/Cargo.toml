@@ -11,7 +11,6 @@ anyhow.workspace = true
 chrono.workspace = true
 lovely-config.workspace = true
 parking_lot.workspace = true
-portable-pty.workspace = true
 regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -20,5 +19,12 @@ unicode-width.workspace = true
 uuid.workspace = true
 vte.workspace = true
 
+[target.'cfg(not(windows))'.dependencies]
+portable-pty.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+] }
